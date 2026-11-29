@@ -1,23 +1,23 @@
 # Upstream source and attribution
 
 - Project: [Yrs / y-crdt](https://github.com/y-crdt/y-crdt).
-- Base package: `yrs` 0.28.0.
-- Published archive: <https://static.crates.io/crates/yrs/yrs-0.28.0.crate>.
-- Archive SHA-256: `52c70dc8beca8666c77612a96889106ca3cd65318609721f464624ff79685da9`.
+- Base package: `yrs` 0.28.2.
+- Published archive: <https://static.crates.io/crates/yrs/yrs-0.28.2.crate>.
+- Archive SHA-256: `66d201de14c6b37b866118d07877abb471f07959c2c6a5cfb0f94235944804d3`.
 - Commit recorded by the archive:
-  `23b7f5693bbf9e7d26340c521ee8647f79bdfba2`.
+  `1c77e8b456828535ed7e71284cd43a14c5d9c237`.
 - Original license: MIT.
 - Original authors: Kevin Jahns and Bartosz Sypytkowski.
 - Myoxus adaptations: Daniel Scharf, copyright 2026, also under MIT.
 
-`upstream/yrs-0.28.0.toml` and `upstream/yrs-0.28.0-vcs.json` retain the
+`upstream/yrs-0.28.2.toml` and `upstream/yrs-0.28.2-vcs.json` retain the
 unmodified manifest and VCS record from the published package. They describe
 the upstream baseline, not the current package identity.
 
 The repository begins with a source-only import of that checksum-verified
 archive, followed by the maintained library changes and standalone packaging.
 It does not import the private Myoxus Git history. The original MIT notice was
-retained from the previously vendored Yrs source because the 0.28.0 archive
+retained from the previously vendored Yrs source because the 0.28.2 archive
 does not include a license file. The original notice is preserved verbatim in
 `upstream/LICENSE-yrs`; LICENSE uses standard MIT formatting with all three
 copyright holders, including Daniel Scharf for the adaptations.

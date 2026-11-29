@@ -1,11 +1,11 @@
-# Changes from Yrs 0.28.0
+# Changes from Yrs 0.28.2
 
 This page describes the maintained library delta. Packaging, repository links
 and standalone test setup are separate from changes to document behavior.
 
 ## Parent/subdocument ownership
 
-Upstream 0.28.0 retains a parent document through its subdocument ownership
+Upstream 0.28.2 retains a parent document through its subdocument ownership
 graph. A strong parent reference in that graph can keep the parent and child
 stores alive after their external handles are dropped.
 
@@ -23,8 +23,7 @@ when updating this implementation. `src/branch.rs` adapts the content match.
 
 ## Selective undo and redo clearing
 
-Upstream `clear_internal` ignores its `clear_undo` and `clear_redo` arguments
-and clears both stacks. The fork honors the flags. Clearing one stack keeps
+Upstream Yrs 0.28.1 merged PR #728 (contributed from this fork), so `clear_internal` now honors `clear_undo` and `clear_redo` upstream. `tests/fork_regressions.rs` retains regression coverage for selective stack clearing. Clearing one stack keeps
 the other usable, clearing both remains supported, and notifications report
 only stacks that actually contained entries. Repeated clearing of an empty
 stack does not invent a change notification.

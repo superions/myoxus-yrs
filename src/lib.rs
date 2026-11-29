@@ -1,5 +1,5 @@
 //! `myoxus-yrs` is the Myoxus-maintained fork of [Yrs](https://github.com/y-crdt/y-crdt),
-//! based on Yrs 0.28.0. The Cargo package is `myoxus-yrs`; its Rust crate name remains `yrs`.
+//! based on Yrs 0.28.2. The Cargo package is `myoxus-yrs`; its Rust crate name remains `yrs`.
 //! It implements the [Yjs](https://github.com/yjs/yjs) CRDT using **Shared Types**.
 //! This fork preserves distinct [`Any::BigInt`] values and sorts object keys during
 //! encoding. Review the [fork changes](https://github.com/superions/myoxus-yrs/blob/main/docs/CHANGES.md)
@@ -304,7 +304,7 @@
 //! Among very popular features of many user-facing applications is an ability to revert/reapply
 //! operations performed by user. This becomes even more complicated, once we consider multiple peers
 //! collaborating on the same document, as we may need to skip over the changes synchronized from
-//! remote peers - even thou they could have happened later - in order to only undo our own actions.
+//! remote peers - even though they could have happened later - in order to only undo our own actions.
 //! [UndoManager] is a Yrs response for these needs, supporting wide variety of options:
 //!
 //! ```rust

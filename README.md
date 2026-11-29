@@ -3,7 +3,7 @@
 A Myoxus-maintained fork of [Yrs](https://github.com/y-crdt/y-crdt), the Rust
 implementation of the [Yjs](https://yjs.dev/) collaborative editing CRDT.
 
-This fork starts from **Yrs 0.28.0** and keeps the changes needed by Myoxus for
+This fork starts from **Yrs 0.28.2** and keeps the changes needed by Myoxus for
 document lifetime, editing history and persisted data. It is maintained by
 **Daniel Scharf** and is an independent project. The original Yrs authors are
 Kevin Jahns and Bartosz Sypytkowski.
@@ -31,7 +31,7 @@ The package name is `myoxus-yrs`; the Rust library name remains `yrs`, so existi
 
 ```toml
 [dependencies]
-yrs = { package = "myoxus-yrs", version = "=0.28.0-myoxus.1" }
+yrs = { package = "myoxus-yrs", version = "=0.28.2-myoxus.1" }
 ```
 
 Commit `Cargo.lock` for reproducible application builds. Unreleased changes can
@@ -49,7 +49,7 @@ text.insert(&mut doc.transact_mut(), 0, "Hello from Myoxus");
 assert_eq!(text.get_string(&doc.transact()), "Hello from Myoxus");
 ```
 
-Version [0.28.0-myoxus.1](https://crates.io/crates/myoxus-yrs/0.28.0-myoxus.1)
+Version [0.28.2-myoxus.1](https://crates.io/crates/myoxus-yrs/0.28.2-myoxus.1)
 was published on crates.io on 2026-10-17. It is the first Myoxus prerelease,
 based on Yrs 0.28.0; consumers must select the prerelease explicitly. See
 [release and registry notes](docs/RELEASING.md).
@@ -62,7 +62,7 @@ older peers. Select it according to your existing peer/protocol requirements.
 `sync` requires observer callbacks to be `Send + Sync`; `weak` enables weak
 references and quotations.
 
-Read the [published API documentation](https://docs.rs/myoxus-yrs/0.28.0-myoxus.1/yrs/)
+Read the [published API documentation](https://docs.rs/myoxus-yrs/0.28.2-myoxus.1/yrs/)
 or build it with `cargo doc --no-deps --all-features`.
 Upstream documentation is useful background, but it does not describe all
 fork-specific behavior.
