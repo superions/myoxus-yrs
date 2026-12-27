@@ -90,19 +90,7 @@ impl crate::Quotable for ArrayRef {}
 
 impl ToJson for ArrayRef {
     fn to_json<T: ReadTxn>(&self, txn: &T) -> Any {
-        let mut walker = BlockIter::new(self.0);
-        let len = self.0.len();
-        let mut buf = vec![Out::default(); len as usize];
-        let read = walker.slice(txn, &mut buf);
-        if read == len {
-            let res = buf.into_iter().map(|v| v.to_json(txn)).collect();
-            Any::Array(res)
-        } else {
-            panic!(
-                "Defect: Array::to_json didn't read all elements ({}/{})",
-                read, len
-            )
-        }
+        crate::out::out_to_json(&Out::YArray(self.clone()), txn)
     }
 }
 
@@ -151,11 +139,10 @@ impl AsPrelim for ArrayRef {
     type Prelim = ArrayPrelim;
 
     fn as_prelim<T: ReadTxn>(&self, txn: &T) -> Self::Prelim {
-        let mut prelim = Vec::with_capacity(self.len(txn) as usize);
-        for value in self.iter(txn) {
-            prelim.push(value.as_prelim(txn));
+        match crate::out::out_as_prelim(&Out::YArray(self.clone()), txn) {
+            In::Array(prelim) => prelim,
+            _ => unreachable!(),
         }
-        ArrayPrelim(prelim)
     }
 }
 

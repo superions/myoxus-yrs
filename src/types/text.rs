@@ -467,12 +467,10 @@ impl AsPrelim for TextRef {
     type Prelim = DeltaPrelim;
 
     fn as_prelim<T: ReadTxn>(&self, txn: &T) -> Self::Prelim {
-        let delta: Vec<Delta<In>> = self
-            .diff(txn, YChange::identity)
-            .into_iter()
-            .map(|diff| Delta::Inserted(diff.insert.as_prelim(txn), diff.attributes))
-            .collect();
-        DeltaPrelim(delta)
+        match crate::out::out_as_prelim(&Out::YText(self.clone()), txn) {
+            In::Text(prelim) => prelim,
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -1128,7 +1126,7 @@ impl<T> From<Diff<T>> for Delta {
 
 #[repr(transparent)]
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct DeltaPrelim(Vec<Delta<In>>);
+pub struct DeltaPrelim(pub(crate) Vec<Delta<In>>);
 
 impl Deref for DeltaPrelim {
     type Target = [Delta<In>];

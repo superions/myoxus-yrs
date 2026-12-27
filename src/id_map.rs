@@ -1,5 +1,5 @@
 use crate::block::{BlockRange, ClientID};
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind};
 use crate::encoding::serde::{from_any, to_any};
 use crate::ids::{IdMapInner, IdRanges, Merge};
 use crate::updates::decoder::{Decode, Decoder};
@@ -404,45 +404,55 @@ impl<A: DeserializeOwned + PartialEq + Eq + Hash + Clone> Decode for IdMap<A> {
         for _ in 0..num_clients {
             decoder.reset_ds_cur_val();
             let diff: u64 = decoder.read_var()?;
-            let client = last_client_id + diff;
+            let client = last_client_id
+                .checked_add(diff)
+                .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
+            let client_id = ClientID::try_new(client).ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
             last_client_id = client;
             let num_ranges: u32 = decoder.read_var()?;
-            let mut entries: SmallVec<[(Range<u32>, ContentAttributes<A>); 1]> = SmallVec::new();
+            let ranges = id_map.inner.clients_mut().entry(client_id).or_default();
 
             for _ in 0..num_ranges {
                 let range_clock = decoder.read_ds_clock()?;
                 let range_len = decoder.read_ds_len()?;
+                if range_len == 0 {
+                    return Err(Error::Malformed(MalformedKind::EmptyBlock));
+                }
+                let range_end = range_clock
+                    .checked_add(range_len)
+                    .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
                 let attrs_len: u32 = decoder.read_var()?;
                 let mut attrs: SmallVec<[ContentAttribute<A>; 2]> = SmallVec::new();
 
                 for _ in 0..attrs_len {
                     let attr_id: usize = decoder.read_var()?;
-                    if attr_id >= visited_attributions.len() {
+                    if attr_id == visited_attributions.len() {
                         let attr_name_id: usize = decoder.read_var()?;
-                        if attr_name_id >= visited_attr_names.len() {
+                        if attr_name_id == visited_attr_names.len() {
                             let name = decoder.read_string()?.to_string();
                             visited_attr_names.push(name);
+                        } else if attr_name_id > visited_attr_names.len() {
+                            return Err(Error::UnexpectedValue);
                         }
+                        let attr_name = visited_attr_names
+                            .get(attr_name_id)
+                            .ok_or(Error::UnexpectedValue)?
+                            .clone();
                         let any = decoder.read_any()?;
                         let value: A = from_any(&any)?;
-                        visited_attributions.push(ContentAttribute::new(
-                            visited_attr_names[attr_name_id].clone(),
-                            value,
-                        ));
+                        visited_attributions.push(ContentAttribute::new(attr_name, value));
+                    } else if attr_id > visited_attributions.len() {
+                        return Err(Error::UnexpectedValue);
                     }
-                    attrs.push(visited_attributions[attr_id].clone());
+                    let attr = visited_attributions
+                        .get(attr_id)
+                        .ok_or(Error::UnexpectedValue)?
+                        .clone();
+                    attrs.push(attr);
                 }
 
-                entries.push((
-                    range_clock..(range_clock + range_len),
-                    ContentAttributes(attrs),
-                ));
+                ranges.insert_with(range_clock..range_end, ContentAttributes(attrs));
             }
-
-            id_map
-                .inner
-                .clients_mut()
-                .insert(ClientID::new(client), IdRanges::from_raw(entries));
         }
 
         for attr in visited_attributions {

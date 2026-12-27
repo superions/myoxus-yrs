@@ -1,4 +1,4 @@
-use crate::encoding::read::{Error, Read};
+use crate::encoding::read::{Error, MalformedKind, Read};
 use crate::encoding::write::Write;
 use serde::de::Visitor;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -38,58 +38,137 @@ impl Any {
         T::try_from(self)
     }
 
+    /// Default maximum container nesting depth enforced by [`Any::decode`].
+    pub const DEFAULT_MAX_DEPTH: usize = 512;
+
     pub fn decode<R: Read>(decoder: &mut R) -> Result<Self, Error> {
-        Ok(match decoder.read_u8()? {
-            // CASE 127: undefined
-            127 => Any::Undefined,
-            // CASE 126: null
-            126 => Any::Null,
-            // CASE 125: integer
-            125 => Any::Number(Number::Int(decoder.read_var::<i64>()?)),
-            // CASE 124: float32
-            124 => Any::Number(Number::Float(decoder.read_f32()? as f64)),
-            // CASE 123: float64
-            123 => Any::Number(Number::Float(decoder.read_f64()?)),
-            // CASE 122: bigint
-            122 => Any::BigInt(decoder.read_i64()?),
-            // CASE 121: boolean (false)
-            121 => Any::Bool(false),
-            // CASE 120: boolean (true)
-            120 => Any::Bool(true),
-            // CASE 119: string
-            119 => {
-                let str = decoder.read_string()?;
-                Any::String(Arc::from(str))
-            }
-            // CASE 118: Map<string,Any>
-            118 => {
-                let len: usize = decoder.read_var()?;
-                // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
-                // (see `Update::decode`'s `try_reserve`).
-                let mut map = HashMap::new();
-                map.try_reserve(len)?;
-                for _ in 0..len {
-                    let key = decoder.read_string()?;
-                    map.insert(key.to_owned(), Any::decode(decoder)?);
+        Self::decode_with_max_depth(decoder, Self::DEFAULT_MAX_DEPTH)
+    }
+
+    pub fn decode_with_max_depth<R: Read>(
+        decoder: &mut R,
+        max_depth: usize,
+    ) -> Result<Self, Error> {
+        const MAX_PREALLOC: usize = 1024;
+
+        enum DecodeFrame {
+            Array {
+                items: Vec<Any>,
+                remaining: usize,
+            },
+            Map {
+                entries: HashMap<String, Any>,
+                remaining: usize,
+                current_key: Option<String>,
+            },
+        }
+
+        let mut stack: Vec<DecodeFrame> = Vec::new();
+
+        loop {
+            if let Some(DecodeFrame::Map {
+                current_key,
+                remaining,
+                ..
+            }) = stack.last_mut()
+            {
+                if *remaining > 0 && current_key.is_none() {
+                    *current_key = Some(decoder.read_string()?.to_owned());
                 }
-                Any::Map(Arc::new(map))
             }
-            // CASE 117: Array<Any>
-            117 => {
-                let len: usize = decoder.read_var()?;
-                // `len` is attacker-controlled; a fallible reservation avoids an allocation bomb
-                // (see `Update::decode`'s `try_reserve`).
-                let mut arr = Vec::new();
-                arr.try_reserve(len)?;
-                for _ in 0..len {
-                    arr.push(Any::decode(decoder)?);
+
+            let tag = decoder.read_u8()?;
+            let mut completed = match tag {
+                // CASE 127: undefined
+                127 => Some(Any::Undefined),
+                // CASE 126: null
+                126 => Some(Any::Null),
+                // CASE 125: integer
+                125 => Some(Any::Number(Number::Int(decoder.read_var::<i64>()?))),
+                // CASE 124: float32
+                124 => Some(Any::Number(Number::Float(decoder.read_f32()? as f64))),
+                // CASE 123: float64
+                123 => Some(Any::Number(Number::Float(decoder.read_f64()?))),
+                // CASE 122: bigint
+                122 => Some(Any::BigInt(decoder.read_i64()?)),
+                // CASE 121: boolean (false)
+                121 => Some(Any::Bool(false)),
+                // CASE 120: boolean (true)
+                120 => Some(Any::Bool(true)),
+                // CASE 119: string
+                119 => Some(Any::String(Arc::from(decoder.read_string()?))),
+                // CASE 118: Map<string,Any>
+                118 => {
+                    if stack.len() >= max_depth {
+                        return Err(Error::Malformed(MalformedKind::MaxDepthExceeded));
+                    }
+                    let len: usize = decoder.read_var()?;
+                    if len == 0 {
+                        Some(Any::Map(Arc::new(HashMap::new())))
+                    } else {
+                        let mut entries = HashMap::new();
+                        entries.try_reserve(len.min(MAX_PREALLOC))?;
+                        stack.push(DecodeFrame::Map {
+                            entries,
+                            remaining: len,
+                            current_key: None,
+                        });
+                        None
+                    }
                 }
-                Any::Array(Arc::from(arr))
+                // CASE 117: Array<Any>
+                117 => {
+                    if stack.len() >= max_depth {
+                        return Err(Error::Malformed(MalformedKind::MaxDepthExceeded));
+                    }
+                    let len: usize = decoder.read_var()?;
+                    if len == 0 {
+                        Some(Any::Array(Arc::from(Vec::new())))
+                    } else {
+                        let mut items = Vec::new();
+                        items.try_reserve(len.min(MAX_PREALLOC))?;
+                        stack.push(DecodeFrame::Array {
+                            items,
+                            remaining: len,
+                        });
+                        None
+                    }
+                }
+                // CASE 116: buffer
+                116 => Some(Any::Buffer(Arc::from(decoder.read_buf()?))),
+                _ => return Err(Error::UnexpectedValue),
+            };
+
+            while let Some(value) = completed.take() {
+                match stack.last_mut() {
+                    None => return Ok(value),
+                    Some(DecodeFrame::Array { items, remaining }) => {
+                        items.push(value);
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            if let Some(DecodeFrame::Array { items, .. }) = stack.pop() {
+                                completed = Some(Any::Array(Arc::from(items)));
+                            }
+                        }
+                    }
+                    Some(DecodeFrame::Map {
+                        entries,
+                        remaining,
+                        current_key,
+                    }) => {
+                        if let Some(key) = current_key.take() {
+                            entries.insert(key, value);
+                        }
+                        *remaining -= 1;
+                        if *remaining == 0 {
+                            if let Some(DecodeFrame::Map { entries, .. }) = stack.pop() {
+                                completed = Some(Any::Map(Arc::new(entries)));
+                            }
+                        }
+                    }
+                }
             }
-            // CASE 116: buffer
-            116 => Any::Buffer(Arc::from(decoder.read_buf()?)),
-            _ => return Err(Error::UnexpectedValue),
-        })
+        }
     }
 
     // Encode data with efficient binary format.
@@ -125,88 +204,97 @@ impl Any {
     // [31-127] the end of the data range is used for data encoding by
     //          lib0/encoding.js
     pub fn encode<W: Write>(&self, encoder: &mut W) {
-        match self {
-            Any::Undefined => {
-                // TYPE 127: undefined
-                encoder.write_u8(127)
-            }
-            Any::Null => {
-                // TYPE 126: null
-                encoder.write_u8(126)
-            }
-            Any::Bool(bool) => {
-                // TYPE 120/121: boolean (true/false)
-                encoder.write_u8(if *bool { 120 } else { 121 })
-            }
-            Any::String(str) => {
-                // TYPE 119: String
-                encoder.write_u8(119);
-                encoder.write_string(&str)
-            }
-            Any::Number(num) => {
-                match *num {
-                    Number::Int(n) => {
-                        // ensure max compatibility with yjs lib0 number encoding
-                        if n >= -0x7FFFFFFF && n <= 0x7FFFFFFF {
-                            // TYPE 125: INTEGER
-                            encoder.write_u8(125);
-                            encoder.write_var(n)
-                        } else if (n as f32) as i128 == n as i128 {
-                            // TYPE 124: FLOAT32
-                            encoder.write_u8(124);
-                            encoder.write_f32(n as f32)
-                        } else if (n as f64) as i128 == n as i128 {
-                            // TYPE 123: FLOAT64
-                            encoder.write_u8(123);
-                            encoder.write_f64(n as f64)
-                        } else {
-                            // TYPE 122: BigInt
-                            encoder.write_u8(122);
-                            encoder.write_i64(n)
+        enum EncodeStep<'a> {
+            Value(&'a Any),
+            MapKey(&'a str),
+        }
+
+        let mut stack = vec![EncodeStep::Value(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                EncodeStep::MapKey(key) => encoder.write_string(key),
+                EncodeStep::Value(value) => match value {
+                    Any::Undefined => {
+                        // TYPE 127: undefined
+                        encoder.write_u8(127)
+                    }
+                    Any::Null => {
+                        // TYPE 126: null
+                        encoder.write_u8(126)
+                    }
+                    Any::Bool(bool) => {
+                        // TYPE 120/121: boolean (true/false)
+                        encoder.write_u8(if *bool { 120 } else { 121 })
+                    }
+                    Any::String(str) => {
+                        // TYPE 119: String
+                        encoder.write_u8(119);
+                        encoder.write_string(str)
+                    }
+                    Any::Number(num) => match *num {
+                        Number::Int(n) => {
+                            // ensure max compatibility with yjs lib0 number encoding
+                            if n >= -0x7FFFFFFF && n <= 0x7FFFFFFF {
+                                // TYPE 125: INTEGER
+                                encoder.write_u8(125);
+                                encoder.write_var(n)
+                            } else if (n as f32) as i128 == n as i128 {
+                                // TYPE 124: FLOAT32
+                                encoder.write_u8(124);
+                                encoder.write_f32(n as f32)
+                            } else if (n as f64) as i128 == n as i128 {
+                                // TYPE 123: FLOAT64
+                                encoder.write_u8(123);
+                                encoder.write_f64(n as f64)
+                            } else {
+                                // TYPE 122: BigInt
+                                encoder.write_u8(122);
+                                encoder.write_i64(n)
+                            }
+                        }
+                        Number::Float(n) => {
+                            if (n as f32) as f64 == n {
+                                // TYPE 124: FLOAT32
+                                encoder.write_u8(124);
+                                encoder.write_f32(n as f32)
+                            } else {
+                                // TYPE 123: FLOAT64
+                                encoder.write_u8(123);
+                                encoder.write_f64(n)
+                            }
+                        }
+                    },
+                    Any::BigInt(value) => {
+                        encoder.write_u8(122);
+                        encoder.write_i64(*value);
+                    }
+                    Any::Array(arr) => {
+                        // TYPE 117: Array
+                        encoder.write_u8(117);
+                        encoder.write_var(arr.len() as u64);
+                        for el in arr.iter().rev() {
+                            stack.push(EncodeStep::Value(el));
                         }
                     }
-                    Number::Float(n) => {
-                        if (n as f32) as f64 == n {
-                            // TYPE 124: FLOAT32
-                            encoder.write_u8(124);
-                            encoder.write_f32(n as f32)
-                        } else {
-                            // TYPE 123: FLOAT64
-                            encoder.write_u8(123);
-                            encoder.write_f64(n)
+                    Any::Map(map) => {
+                        // TYPE 118: Map
+                        encoder.write_u8(118);
+                        encoder.write_var(map.len() as u64);
+                        // Object field order has no protocol meaning. Stable encoding is
+                        // required when full document updates are used as revision hashes.
+                        let mut entries: Vec<_> = map.iter().collect();
+                        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                        for (key, value) in entries.into_iter().rev() {
+                            stack.push(EncodeStep::Value(value));
+                            stack.push(EncodeStep::MapKey(key.as_str()));
                         }
                     }
-                }
-            }
-            Any::BigInt(value) => {
-                encoder.write_u8(122);
-                encoder.write_i64(*value);
-            }
-            Any::Array(arr) => {
-                // TYPE 117: Array
-                encoder.write_u8(117);
-                encoder.write_var(arr.len() as u64);
-                for el in arr.iter() {
-                    el.encode(encoder);
-                }
-            }
-            Any::Map(map) => {
-                // TYPE 118: Map
-                encoder.write_u8(118);
-                encoder.write_var(map.len() as u64);
-                // Object field order has no protocol meaning. Stable encoding is
-                // required when full document updates are used as revision hashes.
-                let mut entries: Vec<_> = map.iter().collect();
-                entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
-                for (key, value) in entries {
-                    encoder.write_string(&key);
-                    value.encode(encoder);
-                }
-            }
-            Any::Buffer(buf) => {
-                // TYPE 116: Buffer
-                encoder.write_u8(116);
-                encoder.write_buf(&buf)
+                    Any::Buffer(buf) => {
+                        // TYPE 116: Buffer
+                        encoder.write_u8(116);
+                        encoder.write_buf(buf)
+                    }
+                },
             }
         }
     }
@@ -216,8 +304,60 @@ impl Any {
     }
 
     pub fn to_json(&self, buf: &mut String) {
-        let json = serde_json::to_string(self).unwrap();
-        buf.push_str(&json);
+        enum JsonStep<'a> {
+            Value(&'a Any),
+            Key(&'a str),
+            Raw(&'static str),
+        }
+
+        let mut stack = vec![JsonStep::Value(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                JsonStep::Raw(raw) => buf.push_str(raw),
+                JsonStep::Key(key) => {
+                    buf.push_str(&serde_json::to_string(key).unwrap());
+                }
+                JsonStep::Value(value) => match value {
+                    Any::Null | Any::Undefined => buf.push_str("null"),
+                    Any::Bool(true) => buf.push_str("true"),
+                    Any::Bool(false) => buf.push_str("false"),
+                    Any::Number(num) => match num.as_i64() {
+                        Some(n) => buf.push_str(&serde_json::to_string(&n).unwrap()),
+                        None => match num.as_f64() {
+                            Some(n) => buf.push_str(&serde_json::to_string(&n).unwrap()),
+                            None => buf.push_str("null"),
+                        },
+                    },
+                    Any::BigInt(n) => buf.push_str(&serde_json::to_string(n).unwrap()),
+                    Any::String(s) => buf.push_str(&serde_json::to_string(s.as_ref()).unwrap()),
+                    Any::Buffer(b) => buf.push_str(&serde_json::to_string(b.as_ref()).unwrap()),
+                    Any::Array(arr) => {
+                        buf.push('[');
+                        stack.push(JsonStep::Raw("]"));
+                        for (i, el) in arr.iter().enumerate().rev() {
+                            stack.push(JsonStep::Value(el));
+                            if i > 0 {
+                                stack.push(JsonStep::Raw(","));
+                            }
+                        }
+                    }
+                    Any::Map(map) => {
+                        buf.push('{');
+                        stack.push(JsonStep::Raw("}"));
+                        let mut entries: Vec<_> = map.iter().collect();
+                        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                        for (i, (k, v)) in entries.into_iter().enumerate().rev() {
+                            stack.push(JsonStep::Value(v));
+                            stack.push(JsonStep::Raw(":"));
+                            stack.push(JsonStep::Key(k.as_str()));
+                            if i > 0 {
+                                stack.push(JsonStep::Raw(","));
+                            }
+                        }
+                    }
+                },
+            }
+        }
     }
 
     /// Returns an iterator over an inner values of an array or a map, current reference represents.
@@ -238,46 +378,94 @@ impl Any {
     }
 }
 
-impl std::fmt::Display for Any {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Any::Null => f.write_str("null"),
-            Any::Undefined => f.write_str("undefined"),
-            Any::Bool(value) => write!(f, "{}", value),
-            Any::Number(value) => write!(f, "{}", value),
-            Any::BigInt(value) => write!(f, "{}", value),
-            Any::String(value) => f.write_str(value.as_ref()),
-            Any::Array(values) => {
-                write!(f, "[")?;
-                let mut i = values.iter();
-                if let Some(value) = i.next() {
-                    value.fmt(f)?;
+impl Any {
+    /// Drops a deeply nested [`Any`] tree iteratively using a heap worklist instead of call-stack
+    /// recursion. Useful if callers programmatically construct trees deeper than
+    /// [`Any::DEFAULT_MAX_DEPTH`].
+    pub fn drop_iterative(self) {
+        if !matches!(self, Any::Array(_) | Any::Map(_)) {
+            return;
+        }
+        let mut stack = vec![self];
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Any::Array(arr) => {
+                    if let Some(slice) = Arc::get_mut(arr) {
+                        for elem in slice.iter_mut() {
+                            if matches!(elem, Any::Array(_) | Any::Map(_)) {
+                                stack.push(std::mem::replace(elem, Any::Null));
+                            }
+                        }
+                    }
                 }
-                while let Some(value) = i.next() {
-                    write!(f, ", ")?;
-                    value.fmt(f)?;
+                Any::Map(map) => {
+                    if let Some(m) = Arc::get_mut(map) {
+                        for (_, mut val) in m.drain() {
+                            if matches!(val, Any::Array(_) | Any::Map(_)) {
+                                stack.push(std::mem::replace(&mut val, Any::Null));
+                            }
+                        }
+                    }
                 }
-                write!(f, "]")
-            }
-            Any::Map(entries) => {
-                write!(f, "{{")?;
-                let mut i = entries.iter();
-                if let Some((key, value)) = i.next() {
-                    write!(f, "{}: {}", key, value)?;
-                }
-                while let Some((key, value)) = i.next() {
-                    write!(f, ", {}: {}", key, value)?;
-                }
-                write!(f, "}}")
-            }
-            Any::Buffer(value) => {
-                f.write_str("0x")?;
-                for &byte in value.iter() {
-                    write!(f, "{:02x}", byte)?;
-                }
-                Ok(())
+                _ => {}
             }
         }
+    }
+}
+
+impl std::fmt::Display for Any {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        enum DisplayStep<'a> {
+            Value(&'a Any),
+            Raw(&'static str),
+            MapKey(&'a str),
+        }
+
+        let mut stack = vec![DisplayStep::Value(self)];
+        while let Some(step) = stack.pop() {
+            match step {
+                DisplayStep::Raw(s) => f.write_str(s)?,
+                DisplayStep::MapKey(k) => write!(f, "{}: ", k)?,
+                DisplayStep::Value(value) => match value {
+                    Any::Null => f.write_str("null")?,
+                    Any::Undefined => f.write_str("undefined")?,
+                    Any::Bool(value) => write!(f, "{}", value)?,
+                    Any::Number(value) => write!(f, "{}", value)?,
+                    Any::BigInt(value) => write!(f, "{}", value)?,
+                    Any::String(value) => f.write_str(value.as_ref())?,
+                    Any::Array(values) => {
+                        f.write_str("[")?;
+                        stack.push(DisplayStep::Raw("]"));
+                        for (i, v) in values.iter().enumerate().rev() {
+                            stack.push(DisplayStep::Value(v));
+                            if i > 0 {
+                                stack.push(DisplayStep::Raw(", "));
+                            }
+                        }
+                    }
+                    Any::Map(entries) => {
+                        f.write_str("{")?;
+                        stack.push(DisplayStep::Raw("}"));
+                        let mut sorted: Vec<_> = entries.iter().collect();
+                        sorted.sort_unstable_by(|(l, _), (r, _)| l.cmp(r));
+                        for (i, (key, val)) in sorted.into_iter().enumerate().rev() {
+                            stack.push(DisplayStep::Value(val));
+                            stack.push(DisplayStep::MapKey(key.as_str()));
+                            if i > 0 {
+                                stack.push(DisplayStep::Raw(", "));
+                            }
+                        }
+                    }
+                    Any::Buffer(value) => {
+                        f.write_str("0x")?;
+                        for &byte in value.iter() {
+                            write!(f, "{:02x}", byte)?;
+                        }
+                    }
+                },
+            }
+        }
+        Ok(())
     }
 }
 

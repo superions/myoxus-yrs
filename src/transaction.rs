@@ -20,7 +20,7 @@ use crate::{
 use async_lock::{RwLockReadGuard, RwLockWriteGuard};
 use smallvec::SmallVec;
 use std::cell::OnceCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
 use std::hash::Hash;
 use std::ops::{Deref, DerefMut};
@@ -366,38 +366,46 @@ pub trait WriteTxn: Sized {
 }
 
 fn merge_pending_v1(update: Vec<u8>, store: &Store) -> Vec<u8> {
-    let mut merge = VecDeque::new();
+    let mut extra = Vec::new();
     if let Some(pending) = store.pending.as_ref() {
-        merge.push_back(pending.update.encode_v1());
+        extra.push(pending.update.encode_v1());
     }
     if let Some(pending_ds) = store.pending_ds.as_ref() {
         let mut u = Update::new();
         u.delete_set = pending_ds.clone();
-        merge.push_back(u.encode_v1());
+        extra.push(u.encode_v1());
     }
-    if merge.is_empty() {
+    if extra.is_empty() {
         update
     } else {
-        merge.push_front(update);
-        merge_updates_v1(merge).unwrap()
+        let mut slices = Vec::with_capacity(1 + extra.len());
+        slices.push(update.as_slice());
+        for buf in &extra {
+            slices.push(buf.as_slice());
+        }
+        merge_updates_v1(slices).unwrap_or(update)
     }
 }
 
 fn merge_pending_v2(update: Vec<u8>, store: &Store) -> Vec<u8> {
-    let mut merge = VecDeque::new();
+    let mut extra = Vec::new();
     if let Some(pending) = store.pending.as_ref() {
-        merge.push_back(pending.update.encode_v2());
+        extra.push(pending.update.encode_v2());
     }
     if let Some(pending_ds) = store.pending_ds.as_ref() {
         let mut u = Update::new();
         u.delete_set = pending_ds.clone();
-        merge.push_back(u.encode_v2());
+        extra.push(u.encode_v2());
     }
-    if merge.is_empty() {
+    if extra.is_empty() {
         update
     } else {
-        merge.push_front(update);
-        merge_updates_v2(merge).unwrap()
+        let mut slices = Vec::with_capacity(1 + extra.len());
+        slices.push(update.as_slice());
+        for buf in &extra {
+            slices.push(buf.as_slice());
+        }
+        merge_updates_v2(slices).unwrap_or(update)
     }
 }
 
@@ -1090,11 +1098,34 @@ impl<'doc> TransactionMut<'doc> {
         }
         self.committed = true;
 
-        // 2. emit 'beforeObserverCalls'
-        if let Some(mut events) = self.store.events.take() {
-            events.emit_before_observer_calls(self);
-            self.store.events = Some(events);
+        struct EventsRestoreGuard<'a, 'doc> {
+            txn: &'a mut TransactionMut<'doc>,
+            events: Option<Box<StoreEvents>>,
         }
+        impl Drop for EventsRestoreGuard<'_, '_> {
+            fn drop(&mut self) {
+                if let Some(events) = self.events.take() {
+                    self.txn.store.events = Some(events);
+                }
+            }
+        }
+        fn with_events<'doc, R>(
+            txn: &mut TransactionMut<'doc>,
+            f: impl FnOnce(&mut TransactionMut<'doc>, &mut StoreEvents) -> R,
+        ) -> Option<R> {
+            let events = txn.store.events.take()?;
+            let mut guard = EventsRestoreGuard {
+                txn,
+                events: Some(events),
+            };
+            let events = guard.events.as_mut().unwrap();
+            Some(f(guard.txn, events))
+        }
+
+        // 2. emit 'beforeObserverCalls'
+        with_events(self, |txn, events| {
+            events.emit_before_observer_calls(txn);
+        });
         // 3. for each change observed by the transaction call type observers
         if !self.changed.is_empty() {
             self.call_observers();
@@ -1105,10 +1136,9 @@ impl<'doc> TransactionMut<'doc> {
         }
 
         // 4. emit 'afterTransaction'
-        if let Some(mut events) = self.store.events.take() {
-            events.emit_after_transaction(self);
-            self.store.events = Some(events);
-        }
+        with_events(self, |txn, events| {
+            events.emit_after_transaction(txn);
+        });
 
         // 5. try GC delete set
         if !self.store.skip_gc {
@@ -1147,12 +1177,11 @@ impl<'doc> TransactionMut<'doc> {
         }
 
         // 9. emit 'afterTransactionCleanup', 'update', 'updateV2'
-        if let Some(mut events) = self.store.events.take() {
-            events.emit_transaction_cleanup(self);
-            events.emit_update_v1(self);
-            events.emit_update_v2(self);
-            self.store.events = Some(events);
-        }
+        with_events(self, |txn, events| {
+            events.emit_transaction_cleanup(txn);
+            events.emit_update_v1(txn);
+            events.emit_update_v2(txn);
+        });
 
         // 10. add and remove subdocs
         if let Some(mut subdocs) = self.subdocs.take() {
@@ -1169,16 +1198,17 @@ impl<'doc> TransactionMut<'doc> {
                 self.store.subdocs.remove(guid);
             }
 
-            let mut removed = if let Some(mut events) = self.store.events.take() {
-                let removed = if events.subdocs_events.has_subscribers() {
-                    let e = SubdocsEvent::new(subdocs);
-                    events.subdocs_events.trigger(|cb| cb(self, &e));
-                    e.removed
-                } else {
-                    subdocs.removed
-                };
-                self.store.events = Some(events);
-                removed
+            let mut removed = if self.store.events.is_some() {
+                with_events(self, |txn, events| {
+                    if events.subdocs_events.has_subscribers() {
+                        let e = SubdocsEvent::new(subdocs);
+                        events.subdocs_events.trigger(|cb| cb(txn, &e));
+                        e.removed
+                    } else {
+                        subdocs.removed
+                    }
+                })
+                .unwrap_or_default()
             } else {
                 subdocs.removed
             };

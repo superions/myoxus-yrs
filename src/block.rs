@@ -82,15 +82,43 @@ type CID = u32;
 pub struct ClientID(CID);
 
 impl ClientID {
+    /// Maximum valid client identifier value (`2^53 - 1`, matching JavaScript `Number.MAX_SAFE_INTEGER`).
+    pub const MAX_SAFE_VALUE: u64 = (1u64 << 53) - 1;
+    #[cfg(not(feature = "small-client"))]
     const MASK: u64 = u64::MAX << 53; // all 1 shifted by 53 bit
+
+    /// Fallibly creates a [`ClientID`], rejecting values `>= 2^53` (or `> u32::MAX` under
+    /// the `small-client` feature).
+    #[inline]
+    pub const fn try_new(value: u64) -> Option<Self> {
+        #[cfg(not(feature = "small-client"))]
+        {
+            if value & Self::MASK != 0 {
+                return None;
+            }
+            // SAFETY: `value | Self::MASK` sets the top 11 bits, so it is always non-zero.
+            Some(ClientID(unsafe {
+                std::num::NonZeroU64::new_unchecked(value | Self::MASK)
+            }))
+        }
+
+        #[cfg(feature = "small-client")]
+        {
+            if value > u32::MAX as u64 {
+                return None;
+            }
+            Some(ClientID(value as u32))
+        }
+    }
+
     /// Creates a [ClientID] from a yjs-compatible client identifier value.
     #[inline]
     pub const fn new(value: u64) -> Self {
-        // SAFETY: (value << 1) | 1 is always >= 1
         #[cfg(not(feature = "small-client"))]
         {
             // client ID should be 53bit: assert that we don't run over it
             debug_assert!(value & Self::MASK == 0);
+            // SAFETY: `value | Self::MASK` sets the top 11 bits, so it is always non-zero.
             return ClientID(unsafe { std::num::NonZeroU64::new_unchecked(value | Self::MASK) });
         }
 
@@ -147,7 +175,9 @@ impl Serialize for ClientID {
 impl<'de> Deserialize<'de> for ClientID {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = u64::deserialize(deserializer)?;
-        Ok(ClientID::new(value))
+        ClientID::try_new(value).ok_or_else(|| {
+            serde::de::Error::custom(format!("client ID out of valid range: {}", value))
+        })
     }
 }
 
@@ -2078,13 +2108,12 @@ impl ItemContent {
         match ref_num & 0b1111 {
             BLOCK_ITEM_DELETED_REF_NUMBER => Ok(ItemContent::Deleted(decoder.read_len()?)),
             BLOCK_ITEM_JSON_REF_NUMBER => {
-                let mut remaining = decoder.read_len()? as i32;
+                let len = decoder.read_len()? as usize;
                 let mut buf = Vec::new();
-                buf.try_reserve(remaining as usize)?;
+                buf.try_reserve(len.min(1024))?;
 
-                while remaining >= 0 {
+                for _ in 0..len {
                     buf.push(decoder.read_string()?.to_owned());
-                    remaining -= 1;
                 }
                 Ok(ItemContent::JSON(buf))
             }
@@ -2103,7 +2132,7 @@ impl ItemContent {
             BLOCK_ITEM_ANY_REF_NUMBER => {
                 let len = decoder.read_len()? as usize;
                 let mut values = Vec::new();
-                values.try_reserve(len)?;
+                values.try_reserve(len.min(1024))?;
 
                 let mut i = 0;
                 while i < len {

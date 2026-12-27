@@ -31,6 +31,8 @@ pub enum XmlIn {
     Fragment(XmlFragmentPrelim),
 }
 
+
+
 impl From<XmlDeltaPrelim> for XmlIn {
     #[inline]
     fn from(value: XmlDeltaPrelim) -> Self {
@@ -282,28 +284,62 @@ impl XmlElementRef {
     }
 }
 
+pub(crate) fn xml_branch_to_string<T: ReadTxn>(
+    root: BranchPtr,
+    is_element: bool,
+    txn: &T,
+) -> String {
+    enum Step {
+        Open(BranchPtr, bool),
+        Close(Arc<str>),
+        Child(Out),
+    }
+
+    let mut out = String::new();
+    let mut stack = vec![Step::Open(root, is_element)];
+
+    while let Some(step) = stack.pop() {
+        match step {
+            Step::Close(tag) => {
+                write!(&mut out, "</{}>", tag).unwrap();
+            }
+            Step::Open(branch, is_elem) => {
+                if is_elem {
+                    let elem = XmlElementRef::from(branch);
+                    let tag = elem.tag().clone();
+                    write!(&mut out, "<{}", tag).unwrap();
+                    let attributes = Attributes(branch.entries(txn));
+                    for (k, v) in attributes {
+                        write!(&mut out, " {}=\"{}\"", k, v).unwrap();
+                    }
+                    out.push('>');
+                    stack.push(Step::Close(tag));
+                }
+                let mut children = Vec::new();
+                for item in branch.iter(txn) {
+                    if !item.is_deleted() {
+                        children.extend(item.content.get_content());
+                    }
+                }
+                for child in children.into_iter().rev() {
+                    stack.push(Step::Child(child));
+                }
+            }
+            Step::Child(content) => match content {
+                Out::YXmlElement(el) => stack.push(Step::Open(el.0, true)),
+                Out::YXmlFragment(fr) => stack.push(Step::Open(fr.0, false)),
+                other => out.push_str(&other.to_string(txn)),
+            },
+        }
+    }
+    out
+}
+
 impl GetString for XmlElementRef {
     /// Converts current XML node into a textual representation. This representation if flat, it
     /// doesn't include any indentation.
     fn get_string<T: ReadTxn>(&self, txn: &T) -> String {
-        let tag: &str = self.tag();
-        let inner = self.0;
-        let mut s = String::new();
-        write!(&mut s, "<{}", tag).unwrap();
-        let attributes = Attributes(inner.entries(txn));
-        for (k, v) in attributes {
-            write!(&mut s, " {}=\"{}\"", k, v).unwrap();
-        }
-        write!(&mut s, ">").unwrap();
-        for i in inner.iter(txn) {
-            if !i.is_deleted() {
-                for content in i.content.get_content() {
-                    write!(&mut s, "{}", content.to_string(txn)).unwrap();
-                }
-            }
-        }
-        write!(&mut s, "</{}>", tag).unwrap();
-        s
+        xml_branch_to_string(self.0, true, txn)
     }
 }
 
@@ -358,32 +394,9 @@ impl AsPrelim for XmlElementRef {
     type Prelim = XmlElementPrelim;
 
     fn as_prelim<T: ReadTxn>(&self, txn: &T) -> Self::Prelim {
-        let attributes: HashMap<Arc<str>, String> = self
-            .0
-            .map
-            .iter()
-            .flat_map(|(k, ptr)| {
-                if ptr.is_deleted() {
-                    None
-                } else if let Some(value) = ptr.content.get_last() {
-                    Some((k.clone(), value.to_string(txn)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let children: Vec<_> = self
-            .children(txn)
-            .map(|v| match v {
-                XmlOut::Element(v) => XmlIn::Element(v.as_prelim(txn)),
-                XmlOut::Fragment(v) => XmlIn::Fragment(v.as_prelim(txn)),
-                XmlOut::Text(v) => XmlIn::Text(v.as_prelim(txn)),
-            })
-            .collect();
-        XmlElementPrelim {
-            tag: self.tag().clone(),
-            attributes,
-            children,
+        match crate::out::out_as_prelim(&Out::YXmlElement(self.clone()), txn) {
+            crate::In::XmlElement(prelim) => prelim,
+            _ => unreachable!(),
         }
     }
 }
@@ -642,26 +655,10 @@ impl AsPrelim for XmlTextRef {
     type Prelim = XmlDeltaPrelim;
 
     fn as_prelim<T: ReadTxn>(&self, txn: &T) -> Self::Prelim {
-        let attributes: HashMap<Arc<str>, String> = self
-            .0
-            .map
-            .iter()
-            .flat_map(|(k, ptr)| {
-                if ptr.is_deleted() {
-                    None
-                } else if let Some(value) = ptr.content.get_last() {
-                    Some((k.clone(), value.to_string(txn)))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let delta: Vec<Delta<In>> = self
-            .diff(txn, YChange::identity)
-            .into_iter()
-            .map(|diff| Delta::Inserted(diff.insert.as_prelim(txn), diff.attributes))
-            .collect();
-        XmlDeltaPrelim { attributes, delta }
+        match crate::out::out_as_prelim(&Out::YXmlText(self.clone()), txn) {
+            crate::In::XmlText(prelim) => prelim,
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -815,16 +812,7 @@ impl GetString for XmlFragmentRef {
     /// Converts current XML node into a textual representation. This representation if flat, it
     /// doesn't include any indentation.
     fn get_string<T: ReadTxn>(&self, txn: &T) -> String {
-        let inner = self.0;
-        let mut s = String::new();
-        for i in inner.iter(txn) {
-            if !i.is_deleted() {
-                for content in i.content.get_content() {
-                    write!(&mut s, "{}", content.to_string(txn)).unwrap();
-                }
-            }
-        }
-        s
+        xml_branch_to_string(self.0, false, txn)
     }
 }
 
@@ -879,15 +867,10 @@ impl AsPrelim for XmlFragmentRef {
     type Prelim = XmlFragmentPrelim;
 
     fn as_prelim<T: ReadTxn>(&self, txn: &T) -> Self::Prelim {
-        let children: Vec<_> = self
-            .children(txn)
-            .map(|v| match v {
-                XmlOut::Element(v) => XmlIn::from(v.as_prelim(txn)),
-                XmlOut::Fragment(v) => XmlIn::from(v.as_prelim(txn)),
-                XmlOut::Text(v) => XmlIn::from(v.as_prelim(txn)),
-            })
-            .collect();
-        XmlFragmentPrelim(children)
+        match crate::out::out_as_prelim(&Out::YXmlFragment(self.clone()), txn) {
+            crate::In::XmlFragment(prelim) => prelim,
+            _ => unreachable!(),
+        }
     }
 }
 
@@ -903,7 +886,7 @@ impl DefaultPrelim for XmlFragmentRef {
 /// A preliminary type that will be materialized into an [XmlFragmentRef] once it will be integrated
 /// into Yrs document.
 #[derive(Debug, Clone, PartialEq, Default)]
-pub struct XmlFragmentPrelim(Vec<XmlIn>);
+pub struct XmlFragmentPrelim(pub(crate) Vec<XmlIn>);
 
 impl XmlFragmentPrelim {
     pub fn new<I, T>(iter: I) -> Self

@@ -43,6 +43,9 @@ pub enum MalformedKind {
     EmptyBlock,
     DuplicateClient,
     ClockOverflow,
+    InvalidClientId,
+    MaxDepthExceeded,
+    LimitExceeded,
 }
 
 impl Display for MalformedKind {
@@ -52,6 +55,9 @@ impl Display for MalformedKind {
             MalformedKind::EmptyBlock => write!(f, "block cannot have 0 length"),
             MalformedKind::DuplicateClient => write!(f, "duplicate non-empty client block section"),
             MalformedKind::ClockOverflow => write!(f, "block clock overflowed u32"),
+            MalformedKind::InvalidClientId => write!(f, "client ID out of valid range"),
+            MalformedKind::MaxDepthExceeded => write!(f, "maximum nesting depth exceeded"),
+            MalformedKind::LimitExceeded => write!(f, "decoder resource limit exceeded"),
         }
     }
 }
@@ -84,12 +90,13 @@ where
 impl<'a> Read for Cursor<'a> {
     /// Take a slice of the next `len` bytes and advance the position by `len`.
     fn read_exact(&mut self, len: usize) -> Result<&[u8], Error> {
-        if self.next + len > self.buf.len() {
-            Err(Error::EndOfBuffer(len))
-        } else {
-            let slice = &self.buf[self.next..(self.next + len)];
-            self.next += len as usize;
-            Ok(slice)
+        match self.next.checked_add(len) {
+            Some(end) if end <= self.buf.len() => {
+                let slice = &self.buf[self.next..end];
+                self.next = end;
+                Ok(slice)
+            }
+            _ => Err(Error::EndOfBuffer(len)),
         }
     }
 

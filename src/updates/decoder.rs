@@ -1,5 +1,6 @@
 use crate::block::ClientID;
-use crate::encoding::read::{Cursor, Error, Read};
+use crate::encoding::read::{Cursor, Error, MalformedKind, Read};
+use std::convert::TryFrom;
 use crate::*;
 use std::sync::Arc;
 
@@ -83,12 +84,11 @@ impl<'a> DecoderV1<'a> {
     }
 
     fn read_id(&mut self) -> Result<ID, Error> {
-        #[cfg(not(feature = "small-client"))]
         let client: u64 = self.read_var()?;
-        #[cfg(feature = "small-client")]
-        let client: u32 = self.read_var()?;
+        let client = ClientID::try_new(client)
+            .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
         let clock = self.read_var()?;
-        Ok(ID::new(ClientID::new(client as u64), clock))
+        Ok(ID::new(client, clock))
     }
 }
 
@@ -144,11 +144,8 @@ impl<'a> Decoder for DecoderV1<'a> {
 
     #[inline]
     fn read_client(&mut self) -> Result<ClientID, Error> {
-        #[cfg(not(feature = "small-client"))]
         let client: u64 = self.cursor.read_var()?;
-        #[cfg(feature = "small-client")]
-        let client: u32 = self.cursor.read_var()?;
-        Ok(ClientID::new(client as u64))
+        ClientID::try_new(client).ok_or(Error::Malformed(MalformedKind::InvalidClientId))
     }
 
     #[inline]
@@ -200,6 +197,8 @@ pub struct DecoderV2<'a> {
     cursor: Cursor<'a>,
     keys: Vec<Arc<str>>,
     ds_curr_val: u32,
+    decoded_elements: usize,
+    element_limit: usize,
     key_clock_decoder: IntDiffOptRleDecoder<'a>,
     client_decoder: UIntOptRleDecoder<'a>,
     left_clock_decoder: IntDiffOptRleDecoder<'a>,
@@ -212,7 +211,18 @@ pub struct DecoderV2<'a> {
 }
 
 impl<'a> DecoderV2<'a> {
-    pub fn new(mut cursor: Cursor<'a>) -> Result<Self, Error> {
+    /// Default element budget formula: `1_000_000 + 16 * payload_len`.
+    pub const fn default_element_limit(payload_len: usize) -> usize {
+        1_000_000usize.saturating_add(16usize.saturating_mul(payload_len))
+    }
+
+    pub fn new(cursor: Cursor<'a>) -> Result<Self, Error> {
+        let limit = Self::default_element_limit(cursor.buf.len());
+        Self::with_element_limit(cursor, limit)
+    }
+
+    /// Creates a [`DecoderV2`] with an explicit decoded-element budget to bound RLE expansion.
+    pub fn with_element_limit(mut cursor: Cursor<'a>, element_limit: usize) -> Result<Self, Error> {
         if cursor.has_content() {
             // read feature flag - currently unused
             let _: u8 = cursor.read_u8()?;
@@ -236,6 +246,8 @@ impl<'a> DecoderV2<'a> {
         Ok(DecoderV2 {
             cursor,
             ds_curr_val: 0,
+            decoded_elements: 0,
+            element_limit,
             keys: Vec::new(),
             key_clock_decoder: IntDiffOptRleDecoder::new(Cursor::new(key_clock_buf)),
             client_decoder: UIntOptRleDecoder::new(Cursor::new(client_buf)),
@@ -247,6 +259,15 @@ impl<'a> DecoderV2<'a> {
             type_ref_decoder: UIntOptRleDecoder::new(Cursor::new(type_ref_buf)),
             len_decoder: UIntOptRleDecoder::new(Cursor::new(len_buf)),
         })
+    }
+
+    #[inline]
+    fn charge_element(&mut self) -> Result<(), Error> {
+        if self.decoded_elements >= self.element_limit {
+            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+        }
+        self.decoded_elements += 1;
+        Ok(())
     }
 
     fn read_usize(buf: &[u8], idx: &mut usize) -> Result<usize, Error> {
@@ -294,6 +315,7 @@ impl<'a> Read for DecoderV2<'a> {
 
     #[inline]
     fn read_string(&mut self) -> Result<&str, Error> {
+        self.charge_element()?;
         self.string_decoder.read_str()
     }
 }
@@ -304,59 +326,83 @@ impl<'a> Decoder for DecoderV2<'a> {
     }
 
     fn read_ds_clock(&mut self) -> Result<u32, Error> {
-        self.ds_curr_val += self.cursor.read_var::<u32>()?;
+        self.charge_element()?;
+        let delta = self.cursor.read_var::<u32>()?;
+        self.ds_curr_val = self
+            .ds_curr_val
+            .checked_add(delta)
+            .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
         Ok(self.ds_curr_val)
     }
 
     fn read_ds_len(&mut self) -> Result<u32, Error> {
-        let diff = self.cursor.read_var::<u32>()? + 1;
-        self.ds_curr_val += diff;
+        self.charge_element()?;
+        let diff = self
+            .cursor
+            .read_var::<u32>()?
+            .checked_add(1)
+            .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
+        self.ds_curr_val = self
+            .ds_curr_val
+            .checked_add(diff)
+            .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
         Ok(diff)
     }
 
     fn read_left_id(&mut self) -> Result<ID, Error> {
-        Ok(ID::new(
-            ClientID::new(self.client_decoder.read_u64()?),
-            self.left_clock_decoder.read_u32()?,
-        ))
+        self.charge_element()?;
+        let client = ClientID::try_new(self.client_decoder.read_u64()?)
+            .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
+        let clock = self.left_clock_decoder.read_u32()?;
+        Ok(ID::new(client, clock))
     }
 
     fn read_right_id(&mut self) -> Result<ID, Error> {
-        Ok(ID::new(
-            ClientID::new(self.client_decoder.read_u64()?),
-            self.right_clock_decoder.read_u32()?,
-        ))
+        self.charge_element()?;
+        let client = ClientID::try_new(self.client_decoder.read_u64()?)
+            .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
+        let clock = self.right_clock_decoder.read_u32()?;
+        Ok(ID::new(client, clock))
     }
 
     fn read_client(&mut self) -> Result<ClientID, Error> {
-        Ok(ClientID::new(self.client_decoder.read_u64()?))
+        self.charge_element()?;
+        ClientID::try_new(self.client_decoder.read_u64()?)
+            .ok_or(Error::Malformed(MalformedKind::InvalidClientId))
     }
 
     fn read_info(&mut self) -> Result<u8, Error> {
+        self.charge_element()?;
         self.info_decoder.read_u8()
     }
 
     fn read_parent_info(&mut self) -> Result<bool, Error> {
+        self.charge_element()?;
         Ok(self.parent_info_decoder.read_u8()? == 1)
     }
 
     fn read_type_ref(&mut self) -> Result<u8, Error> {
-        Ok(self.type_ref_decoder.read_u64()? as u8)
+        self.charge_element()?;
+        u8::try_from(self.type_ref_decoder.read_u64()?).map_err(|_| Error::UnexpectedValue)
     }
 
     fn read_len(&mut self) -> Result<u32, Error> {
-        Ok(self.len_decoder.read_u64()? as u32)
+        self.charge_element()?;
+        u32::try_from(self.len_decoder.read_u64()?).map_err(|_| Error::InvalidVarInt)
     }
 
     fn read_any(&mut self) -> Result<Any, Error> {
+        self.charge_element()?;
         Any::decode(&mut self.cursor)
     }
 
     fn read_json(&mut self) -> Result<Any, Error> {
+        self.charge_element()?;
         Any::decode(&mut self.cursor)
     }
 
     fn read_key(&mut self) -> Result<Arc<str>, Error> {
+        self.charge_element()?;
         let key_clock = self.key_clock_decoder.read_u32()?;
         if let Some(key) = self.keys.get(key_clock as usize) {
             Ok(key.clone())
@@ -376,8 +422,8 @@ impl<'a> Decoder for DecoderV2<'a> {
 struct IntDiffOptRleDecoder<'a> {
     cursor: Cursor<'a>,
     last: u32,
-    count: u32,
-    diff: i32,
+    count: u64,
+    diff: i64,
 }
 
 impl<'a> IntDiffOptRleDecoder<'a> {
@@ -392,17 +438,20 @@ impl<'a> IntDiffOptRleDecoder<'a> {
 
     fn read_u32(&mut self) -> Result<u32, Error> {
         if self.count == 0 {
-            let diff = self.cursor.read_var::<i32>()?;
+            let diff = self.cursor.read_var::<i64>()?;
             // if the first bit is set, we read more data
             let has_count = diff & 1;
-            self.diff = (diff >> 1) as i32;
+            self.diff = diff >> 1;
             self.count = if has_count != 0 {
-                self.cursor.read_var::<u32>()? + 2
+                (self.cursor.read_var::<u32>()? as u64) + 2
             } else {
                 1
             };
         }
-        self.last = ((self.last as i32) + self.diff) as u32;
+        let next = (self.last as i64)
+            .checked_add(self.diff)
+            .ok_or(Error::InvalidVarInt)?;
+        self.last = u32::try_from(next).map_err(|_| Error::InvalidVarInt)?;
         self.count -= 1;
         Ok(self.last)
     }
@@ -411,7 +460,7 @@ impl<'a> IntDiffOptRleDecoder<'a> {
 struct UIntOptRleDecoder<'a> {
     cursor: Cursor<'a>,
     last: u64,
-    count: u32,
+    count: u64,
 }
 
 impl<'a> UIntOptRleDecoder<'a> {
@@ -429,11 +478,11 @@ impl<'a> UIntOptRleDecoder<'a> {
             // if the sign is negative, we read the count too, otherwise count is 1
             let is_negative = s.is_negative();
             if is_negative {
-                self.count = self.cursor.read_var::<u32>()? + 2;
-                self.last = (-s.value()) as u64;
+                self.count = (self.cursor.read_var::<u32>()? as u64) + 2;
+                self.last = s.value().unsigned_abs();
             } else {
                 self.count = 1;
-                self.last = s.value() as u64;
+                self.last = u64::try_from(s.value()).map_err(|_| Error::InvalidVarInt)?;
             }
         }
         self.count -= 1;
@@ -441,10 +490,15 @@ impl<'a> UIntOptRleDecoder<'a> {
     }
 }
 
+enum RleCount {
+    Finite(u64),
+    Tail,
+}
+
 struct RleDecoder<'a> {
     cursor: Cursor<'a>,
     last: u8,
-    count: i32,
+    count: RleCount,
 }
 
 impl<'a> RleDecoder<'a> {
@@ -452,21 +506,28 @@ impl<'a> RleDecoder<'a> {
         RleDecoder {
             cursor,
             last: 0,
-            count: 0,
+            count: RleCount::Finite(0),
         }
     }
 
     fn read_u8(&mut self) -> Result<u8, Error> {
-        if self.count == 0 {
-            self.last = self.cursor.read_u8()?;
-            if self.cursor.has_content() {
-                self.count = (self.cursor.read_var::<u32>()? as i32) + 1; // see encoder implementation for the reason why this is incremented
-            } else {
-                self.count = -1; // read the current value forever
+        match self.count {
+            RleCount::Finite(0) => {
+                self.last = self.cursor.read_u8()?;
+                if self.cursor.has_content() {
+                    let run = (self.cursor.read_var::<u32>()? as u64) + 1;
+                    self.count = RleCount::Finite(run - 1);
+                } else {
+                    self.count = RleCount::Tail;
+                }
+                Ok(self.last)
             }
+            RleCount::Finite(n) => {
+                self.count = RleCount::Finite(n - 1);
+                Ok(self.last)
+            }
+            RleCount::Tail => Ok(self.last),
         }
-        self.count -= 1;
-        Ok(self.last)
     }
 }
 
@@ -482,7 +543,7 @@ impl<'a> StringDecoder<'a> {
         let mut next = cursor.next;
         let str_bin = DecoderV2::read_buf(buf, &mut next)?;
         // Wire bytes must be valid UTF-8.
-        let str = std::str::from_utf8(str_bin).map_err(|_| Error::UnexpectedValue)?;
+        let str = std::str::from_utf8(str_bin).map_err(|_| Error::Malformed(MalformedKind::Utf8))?;
         let len_decoder = UIntOptRleDecoder::new(Cursor { buf, next });
         Ok(StringDecoder {
             pos: 0,
@@ -492,15 +553,22 @@ impl<'a> StringDecoder<'a> {
     }
 
     fn read_str(&mut self) -> Result<&'a str, Error> {
-        let mut remaining = self.len_decoder.read_u64()? as usize;
+        let mut remaining =
+            usize::try_from(self.len_decoder.read_u64()?).map_err(|_| Error::InvalidVarInt)?;
         let mut i = 0;
         let start = &self.buf[self.pos..];
         for c in start.chars() {
             if remaining == 0 {
                 break;
             }
+            let utf16_len = c.len_utf16();
+            remaining = remaining
+                .checked_sub(utf16_len)
+                .ok_or(Error::Malformed(MalformedKind::Utf8))?;
             i += c.len_utf8(); // rust uses offsets as utf-8 bytes
-            remaining -= c.len_utf16(); // but yjs provides them as utf-16
+        }
+        if remaining != 0 {
+            return Err(Error::EndOfBuffer(remaining));
         }
         let result = &start[..i];
         self.pos += i;

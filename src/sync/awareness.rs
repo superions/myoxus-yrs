@@ -7,6 +7,7 @@ use std::sync::Arc;
 use thiserror::Error;
 
 use crate::block::ClientID;
+use crate::encoding::read::MalformedKind;
 use crate::sync::{Clock, Timestamp};
 use crate::updates::decoder::{Decode, Decoder};
 use crate::updates::encoder::{Encode, Encoder};
@@ -160,23 +161,19 @@ impl Awareness {
         let is_removed = match self.states.entry(client_id) {
             Entry::Occupied(mut e) => {
                 let state = e.get_mut();
-                state.data = None;
-                state.clock += 1;
-                true
+                let had_data = state.data.take().is_some();
+                state.clock = state.clock.saturating_add(1);
+                had_data
             }
             Entry::Vacant(e) => {
                 e.insert(ClientState::new(1, self.clock.now(), None));
                 false
             }
         };
-        if is_removed && self.on_update.has_subscribers() || self.on_change.has_subscribers() {
+        if is_removed && (self.on_update.has_subscribers() || self.on_change.has_subscribers()) {
             let e = Event::new(Vec::default(), Vec::default(), vec![client_id]);
-            let mut on_change = std::mem::take(&mut self.on_change);
-            on_change.trigger(|fun| fun(self, &e, None));
-            self.on_change = on_change;
-            let mut on_update = std::mem::take(&mut self.on_update);
-            on_update.trigger(|fun| fun(self, &e, None));
-            self.on_update = on_update;
+            self.on_change.trigger(|fun| fun(self, &e, None));
+            self.on_update.trigger(|fun| fun(self, &e, None));
         }
     }
 
@@ -220,7 +217,7 @@ impl Awareness {
             Entry::Occupied(mut e) => {
                 let state = e.get_mut();
                 state.last_updated = now;
-                state.clock += 1;
+                state.clock = state.clock.saturating_add(1);
                 state.data.replace(json.clone())
             }
             Entry::Vacant(e) => {
@@ -232,7 +229,7 @@ impl Awareness {
     }
 
     fn notify_subscribers(
-        &mut self,
+        &self,
         client_id: ClientID,
         prev_state: Option<Arc<str>>,
         curr_state: Arc<str>,
@@ -252,15 +249,11 @@ impl Awareness {
             }
             let mut e = Event::new(added, changed, Vec::default());
             if !e.is_empty() {
-                let mut on_change = std::mem::take(&mut self.on_change);
-                on_change.trigger(|fun| fun(self, &e, None));
-                self.on_change = on_change;
+                self.on_change.trigger(|fun| fun(self, &e, None));
             }
             e.summary.updated = updated;
             if !e.is_empty() {
-                let mut on_update = std::mem::take(&mut self.on_update);
-                on_update.trigger(|fun| fun(self, &e, None));
-                self.on_update = on_update;
+                self.on_update.trigger(|fun| fun(self, &e, None));
             }
         }
     }
@@ -385,9 +378,14 @@ impl Awareness {
                             None => {
                                 // never let a remote client remove this local state
                                 if client_id == self.doc.client_id() && state.data.is_some() {
-                                    // remote client removed the local state. Do not remove state. Broadcast a message indicating
-                                    // that this client still exists by increasing the clock
-                                    clock += 1;
+                                    // remote client attempted to remove the local state. Keep local state
+                                    // and advance clock without overflowing or letting a spoofed u32::MAX
+                                    // brick subsequent local updates.
+                                    if clock == u32::MAX && state.clock < u32::MAX {
+                                        clock = state.clock.saturating_add(1);
+                                    } else {
+                                        clock = clock.saturating_add(1);
+                                    }
                                 } else {
                                     state.data = None;
                                     if generate_summary {
@@ -396,6 +394,12 @@ impl Awareness {
                                 }
                             }
                             new => {
+                                if client_id == self.doc.client_id()
+                                    && clock == u32::MAX
+                                    && state.clock < u32::MAX
+                                {
+                                    clock = state.clock.saturating_add(1);
+                                }
                                 if generate_summary {
                                     updated.push(client_id);
                                     if state.data.is_some() && state.data != new {
@@ -431,14 +435,10 @@ impl Awareness {
             let summary = if self.on_update.has_subscribers() || self.on_change.has_subscribers() {
                 let mut e = Event::new(added, changed, removed);
                 if !e.is_empty() {
-                    let mut on_change = std::mem::take(&mut self.on_change);
-                    on_change.trigger(|fun| fun(self, &e, origin.as_ref()));
-                    self.on_change = on_change;
+                    self.on_change.trigger(|fun| fun(self, &e, origin.as_ref()));
                 }
                 e.summary.updated = updated;
-                let mut on_update = std::mem::take(&mut self.on_update);
-                on_update.trigger(|fun| fun(self, &e, origin.as_ref()));
-                self.on_update = on_update;
+                self.on_update.trigger(|fun| fun(self, &e, origin.as_ref()));
                 e.summary
             } else {
                 AwarenessUpdateSummary {
@@ -524,13 +524,15 @@ impl Encode for AwarenessUpdate {
 
 impl Decode for AwarenessUpdate {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, crate::encoding::read::Error> {
+        const MAX_PREALLOC: usize = 1024;
         let len: usize = decoder.read_var()?;
-        // `len` is attacker-controlled (awareness updates arrive over the network); a fallible
-        // reservation avoids an allocation bomb (see `Update::decode`'s `try_reserve`).
+        // `len` is attacker-controlled (awareness updates arrive over the network); cap the
+        // initial reservation so a tiny payload declaring a huge count cannot force an OOM.
         let mut clients = HashMap::new();
-        clients.try_reserve(len)?;
+        clients.try_reserve(len.min(MAX_PREALLOC))?;
         for _ in 0..len {
-            let client_id = ClientID::new(decoder.read_var::<u64>()?);
+            let client_id = ClientID::try_new(decoder.read_var::<u64>()?)
+                .ok_or(crate::encoding::read::Error::Malformed(MalformedKind::InvalidClientId))?;
             let clock: u32 = decoder.read_var()?;
             let json: Arc<str> = decoder.read_string()?.into();
             clients.insert(client_id, AwarenessUpdateEntry { clock, json });

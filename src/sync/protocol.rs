@@ -1,5 +1,5 @@
 use crate::encoding::read;
-use crate::encoding::read::Cursor;
+use crate::encoding::read::{Cursor, MalformedKind};
 use crate::error::UpdateError;
 use crate::sync::{awareness, Awareness, AwarenessUpdate};
 use crate::updates::decoder::{Decode, Decoder, DecoderV1};
@@ -74,7 +74,14 @@ pub trait Protocol {
         let mut decoder = DecoderV1::new(Cursor::new(data));
         let mut reader = MessageReader::new(&mut decoder);
         let mut responses = SmallVec::new();
+        let mut count = 0usize;
         while let Some(result) = reader.next() {
+            count += 1;
+            if count > MAX_MESSAGES_PER_FRAME {
+                return Err(Error::DecodingError(read::Error::Malformed(
+                    MalformedKind::LimitExceeded,
+                )));
+            }
             let message = result?;
             if let Some(response) = self.handle_message(awareness, message)? {
                 responses.push(response);
@@ -225,7 +232,14 @@ pub trait AsyncProtocol {
         let mut decoder = DecoderV1::new(Cursor::new(data));
         let mut reader = MessageReader::new(&mut decoder);
         let mut responses = SmallVec::new();
+        let mut count = 0usize;
         while let Some(result) = reader.next() {
+            count += 1;
+            if count > MAX_MESSAGES_PER_FRAME {
+                return Err(Error::DecodingError(read::Error::Malformed(
+                    MalformedKind::LimitExceeded,
+                )));
+            }
             let message = result?;
             if let Some(response) = self.handle_message(awareness, message).await? {
                 responses.push(response);
@@ -343,6 +357,10 @@ pub trait AsyncProtocol {
     }
 }
 
+/// Maximum number of protocol messages accepted in a single frame by [`Protocol::handle`] and
+/// [`AsyncProtocol::handle`], preventing single-byte `MSG_QUERY_AWARENESS` amplification floods.
+pub const MAX_MESSAGES_PER_FRAME: usize = 1024;
+
 /// Tag id for [Message::Sync].
 pub const MSG_SYNC: u8 = 0;
 /// Tag id for [Message::Awareness].
@@ -388,16 +406,15 @@ impl Encode for Message {
                 encoder.write_buf(&update.encode_v1())
             }
             Message::Custom(tag, data) => {
-                encoder.write_u8(*tag);
+                encoder.write_var(*tag);
                 encoder.write_buf(&data);
             }
         }
     }
 }
 
-impl Decode for Message {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, read::Error> {
-        let tag: u8 = decoder.read_var()?;
+impl Message {
+    fn decode_with_tag<D: Decoder>(tag: u8, decoder: &mut D) -> Result<Self, read::Error> {
         match tag {
             MSG_SYNC => {
                 let msg = SyncMessage::decode(decoder)?;
@@ -422,6 +439,13 @@ impl Decode for Message {
                 Ok(Message::Custom(tag, data.to_vec()))
             }
         }
+    }
+}
+
+impl Decode for Message {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, read::Error> {
+        let tag: u8 = decoder.read_var()?;
+        Self::decode_with_tag(tag, decoder)
     }
 }
 
@@ -526,11 +550,34 @@ impl<'a, D: Decoder> Iterator for MessageReader<'a, D> {
     type Item = Result<Message, read::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        match Message::decode(self.0) {
-            Ok(msg) => Some(Ok(msg)),
-            Err(read::Error::EndOfBuffer(_)) => None,
-            Err(error) => Some(Err(error)),
-        }
+        // Distinguish clean EOF at a message boundary from mid-message truncation.
+        let first = match self.0.read_u8() {
+            Ok(b) => b,
+            Err(read::Error::EndOfBuffer(_)) => return None,
+            Err(error) => return Some(Err(error)),
+        };
+        let tag: u8 = if first < 0x80 {
+            first
+        } else {
+            let mut acc = (first & 0x7f) as u64;
+            let mut shift = 7u32;
+            loop {
+                let b = match self.0.read_u8() {
+                    Ok(b) => b,
+                    Err(error) => return Some(Err(error)),
+                };
+                if shift >= 64 || (shift == 63 && b > 1) {
+                    return Some(Err(read::Error::InvalidVarInt));
+                }
+                acc |= ((b & 0x7f) as u64) << shift;
+                if b < 0x80 {
+                    break;
+                }
+                shift += 7;
+            }
+            acc as u8
+        };
+        Some(Message::decode_with_tag(tag, self.0))
     }
 }
 

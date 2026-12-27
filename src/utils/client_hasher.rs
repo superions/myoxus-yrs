@@ -1,29 +1,48 @@
-use std::convert::TryFrom;
-use std::hash::Hasher;
+use std::collections::hash_map::{DefaultHasher, RandomState};
+use std::hash::{BuildHasher, Hasher};
+use std::sync::OnceLock;
 
-// An minimalistic hasher for client-ids!
-// Client-ids are already random only have a size of maximum 64 bit. No reason to spin up
-// cryptographic functions every time a client is queried.
-#[derive(Default)]
+fn process_random_state() -> &'static RandomState {
+    static STATE: OnceLock<RandomState> = OnceLock::new();
+    STATE.get_or_init(RandomState::new)
+}
+
+/// Per-process randomly keyed hasher for [`crate::block::ClientID`] map keys.
+///
+/// Replaces the legacy identity hasher (whose fixed top-11-bit `ClientID` mask forced
+/// universal SwissTable H2 = `0x7F` hash-flooding collisions) while keeping the
+/// `BuildHasherDefault<ClientHasher>` type compatible across public APIs.
 pub struct ClientHasher {
-    prefix: u64,
+    inner: DefaultHasher,
+}
+
+impl Default for ClientHasher {
+    #[inline]
+    fn default() -> Self {
+        Self {
+            inner: process_random_state().build_hasher(),
+        }
+    }
 }
 
 impl Hasher for ClientHasher {
     #[inline]
     fn finish(&self) -> u64 {
-        self.prefix
+        self.inner.finish()
     }
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        debug_assert!(bytes.len() <= 8);
-        // we only expect a single value to be written
-        debug_assert!(self.prefix == 0);
-        self.prefix = if bytes.len() == 4 {
-            u32::from_ne_bytes(<[u8; 4]>::try_from(bytes).unwrap()) as u64
-        } else {
-            u64::from_ne_bytes(<[u8; 8]>::try_from(bytes).unwrap())
-        };
+        self.inner.write(bytes);
+    }
+
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.inner.write_u32(i);
+    }
+
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.inner.write_u64(i);
     }
 }

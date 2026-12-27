@@ -1,4 +1,5 @@
 use crate::encoding::read::{Error, Read};
+use std::convert::TryFrom;
 use crate::encoding::write::Write;
 use std::convert::TryInto;
 
@@ -15,7 +16,7 @@ impl VarInt for usize {
 
     #[inline]
     fn read<R: Read>(r: &mut R) -> Result<Self, Error> {
-        Ok(read_var_u64(r)? as Self)
+        usize::try_from(read_var_u64(r)?).map_err(|_| Error::InvalidVarInt)
     }
 }
 
@@ -34,17 +35,18 @@ impl VarInt for u128 {
     #[inline]
     fn read<R: Read>(r: &mut R) -> Result<Self, Error> {
         let mut num = 0u128;
-        let mut len: usize = 0;
+        let mut shift: u32 = 0;
         loop {
-            let r = r.read_u8()?;
-            num |= u128::wrapping_shl((r & 0b01111111) as u128, len as u32);
-            len += 7;
-            if r < 0b10000000 {
-                return Ok(num);
-            }
-            if len > 180 {
+            let b = r.read_u8()?;
+            let payload = (b & 0b0111_1111) as u128;
+            if shift >= 128 || (shift == 126 && payload > 3) {
                 return Err(Error::InvalidVarInt);
             }
+            num |= payload << shift;
+            if b < 0b1000_0000 {
+                return Ok(num);
+            }
+            shift += 7;
         }
     }
 }
@@ -201,83 +203,89 @@ fn write_var_u64<W: Write>(mut value: u64, w: &mut W) {
     w.write_u8((value & 0b01111111) as u8)
 }
 
-fn write_var_i64<W: Write>(mut value: i64, w: &mut W) {
-    let is_negative = value < 0;
-    value = if is_negative { -value } else { value };
+fn write_var_i64_parts<W: Write>(mut mag: u64, is_negative: bool, w: &mut W) {
     w.write_u8(
         // whether to continue reading
-        (if value > 0b00111111 as i64 { 0b10000000 as u8 } else { 0 })
+        (if mag > 0b0011_1111 { 0b1000_0000 } else { 0 })
             // whether number is negative
-            | (if is_negative { 0b01000000 as u8 } else { 0 })
+            | (if is_negative { 0b0100_0000 } else { 0 })
             // number
-            | (0b00111111 as i64 & value) as u8,
+            | (0b0011_1111 & mag) as u8,
     );
-    value >>= 6;
-    while value > 0 {
+    mag >>= 6;
+    while mag > 0 {
         w.write_u8(
-            if value > 0b01111111 as i64 {
-                0b10000000 as u8
-            } else {
-                0
-            } | (0b01111111 as i64 & value) as u8,
+            (if mag > 0b0111_1111 { 0b1000_0000 } else { 0 }) | (0b0111_1111 & mag) as u8,
         );
-        value >>= 7;
+        mag >>= 7;
     }
 }
 
+fn write_var_i64<W: Write>(value: i64, w: &mut W) {
+    let is_negative = value < 0;
+    write_var_i64_parts(value.unsigned_abs(), is_negative, w);
+}
+
 fn read_var_u64<R: Read>(r: &mut R) -> Result<u64, Error> {
-    let mut num = 0;
-    let mut len: usize = 0;
+    let mut num: u64 = 0;
+    let mut shift: u32 = 0;
     loop {
-        let r = r.read_u8()?;
-        num |= u64::wrapping_shl((r & 0b01111111) as u64, len as u32);
-        len += 7;
-        if r < 0b10000000 {
-            return Ok(num);
-        }
-        if len > 70 {
+        let b = r.read_u8()?;
+        let payload = (b & 0b0111_1111) as u64;
+        if shift >= 64 || (shift == 63 && payload > 1) {
             return Err(Error::InvalidVarInt);
         }
+        num |= payload << shift;
+        if b < 0b1000_0000 {
+            return Ok(num);
+        }
+        shift += 7;
     }
 }
 
 fn read_var_u32<R: Read>(r: &mut R) -> Result<u32, Error> {
-    let mut num = 0;
-    let mut len: usize = 0;
-    loop {
-        let r = r.read_u8()?;
-        num |= u32::wrapping_shl((r & 0b01111111) as u32, len as u32);
-        len += 7;
-        if r < 0b10000000 {
-            return Ok(num);
-        }
-        if len > 70 {
-            // a proper setting for 32bit int would be 35 bits, however for Yjs compatibility
-            // we allow wrap up up to 64bit ints (with int overflow wrap)
-            return Err(Error::InvalidVarInt);
+    // Allow up to valid 64-bit unsigned varints (truncating to low 32 bits) for Yjs
+    // compatibility while still rejecting overlong/overflowing (>64-bit) encodings.
+    Ok(read_var_u64(r)? as u32)
+}
+
+fn read_var_i64_raw<R: Read>(reader: &mut R) -> Result<(i64, bool), Error> {
+    let b0 = reader.read_u8()?;
+    let mut mag: u64 = (b0 & 0b0011_1111) as u64;
+    let is_negative = (b0 & 0b0100_0000) != 0;
+    let mut shift: u32 = 6;
+    if (b0 & 0b1000_0000) != 0 {
+        loop {
+            let b = reader.read_u8()?;
+            let payload = (b & 0b0111_1111) as u64;
+            if shift >= 64 || (shift == 62 && payload > 3) {
+                return Err(Error::InvalidVarInt);
+            }
+            mag |= payload << shift;
+            if b < 0b1000_0000 {
+                break;
+            }
+            shift += 7;
         }
     }
+    let value = if is_negative {
+        if mag == (i64::MAX as u64) + 1 {
+            i64::MIN
+        } else if mag <= i64::MAX as u64 {
+            -(mag as i64)
+        } else {
+            return Err(Error::InvalidVarInt);
+        }
+    } else if mag <= i64::MAX as u64 {
+        mag as i64
+    } else {
+        return Err(Error::InvalidVarInt);
+    };
+    Ok((value, is_negative))
 }
 
 fn read_var_i64<R: Read>(reader: &mut R) -> Result<i64, Error> {
-    let mut r = reader.read_u8()?;
-    let mut num = (r & 0b00111111 as u8) as i64;
-    let mut len: u32 = 6;
-    let is_negative = r & 0b01000000 as u8 > 0;
-    if r & 0b10000000 as u8 == 0 {
-        return Ok(if is_negative { -num } else { num });
-    }
-    loop {
-        r = reader.read_u8()?;
-        num |= (r as i64 & 0b01111111 as i64) << len;
-        len += 7;
-        if r < 0b10000000 as u8 {
-            return Ok(if is_negative { -num } else { num });
-        }
-        if len > 70 {
-            return Err(Error::InvalidVarInt);
-        }
-    }
+    read_var_i64_raw(reader).map(|(value, _)| value)
 }
 
 pub trait SignedVarInt: Sized + Copy {
@@ -328,51 +336,12 @@ impl<T: Sized + Copy> Signed<T> {
 
 impl SignedVarInt for i64 {
     fn write_signed<W: Write>(s: &Signed<Self>, w: &mut W) {
-        let mut value = s.value;
-        let is_negative = s.is_negative;
-        value = if is_negative { -value } else { value };
-        w.write_u8(
-            // whether to continue reading
-            (if value > 0b00111111 as i64 { 0b10000000 as u8 } else { 0 })
-                // whether number is negative
-                | (if is_negative { 0b01000000 as u8 } else { 0 })
-                // number
-                | (0b00111111 as i64 & value) as u8,
-        );
-        value >>= 6;
-        while value > 0 {
-            w.write_u8(
-                if value > 0b01111111 as i64 {
-                    0b10000000 as u8
-                } else {
-                    0
-                } | (0b01111111 as i64 & value) as u8,
-            );
-            value >>= 7;
-        }
+        write_var_i64_parts(s.value.unsigned_abs(), s.is_negative, w);
     }
 
     fn read_signed<R: Read>(reader: &mut R) -> Result<Signed<Self>, Error> {
-        let mut r = reader.read_u8()?;
-        let mut num = (r & 0b00111111 as u8) as i64;
-        let mut len: u32 = 6;
-        let is_negative = r & 0b01000000 as u8 > 0;
-        if r & 0b10000000 as u8 == 0 {
-            let num = if is_negative { -num } else { num };
-            return Ok(Signed::new(num, is_negative));
-        }
-        loop {
-            r = reader.read_u8()?;
-            num |= (r as i64 & 0b01111111 as i64) << len;
-            len += 7;
-            if r < 0b10000000 as u8 {
-                let num = if is_negative { -num } else { num };
-                return Ok(Signed::new(num, is_negative));
-            }
-            if len > 70 {
-                return Err(Error::InvalidVarInt);
-            }
-        }
+        let (value, is_negative) = read_var_i64_raw(reader)?;
+        Ok(Signed::new(value, is_negative))
     }
 }
 

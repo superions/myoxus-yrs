@@ -33,17 +33,33 @@ impl JsonPathEval for Any {
     }
 }
 
+#[inline]
+fn resolve_index(len: usize, idx: i32) -> Option<usize> {
+    if idx >= 0 {
+        Some(idx as usize)
+    } else {
+        len.checked_sub(idx.unsigned_abs() as usize)
+    }
+}
+
 fn slice_iter<'a>(
     any: &'a Any,
     from: usize,
     to: usize,
     by: usize,
 ) -> Option<Box<dyn Iterator<Item = &'a Any> + 'a>> {
+    if by == 0 {
+        return None;
+    }
     match any {
         Any::Array(array) => {
             let to = array.len().min(to);
             Some(Box::new(
-                array.iter().skip(from).take(to - from).step_by(by),
+                array
+                    .iter()
+                    .skip(from)
+                    .take(to.saturating_sub(from))
+                    .step_by(by),
             ))
         }
         _ => None,
@@ -69,14 +85,9 @@ fn index_union_iter<'a>(
 ) -> Option<Box<dyn Iterator<Item = &'a Any> + 'a>> {
     match any {
         Any::Array(array) => {
-            let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (array.len() as i32 + *i) as usize
-                } else {
-                    *i as usize
-                };
-                array.get(i)
-            });
+            let iter = indices
+                .into_iter()
+                .flat_map(move |i| resolve_index(array.len(), *i).and_then(|idx| array.get(idx)));
             Some(Box::new(iter))
         }
         _ => None,
@@ -103,119 +114,123 @@ impl<'a> Iterator for JsonPathIter<'a> {
     type Item = &'a Any;
 
     fn next(&mut self) -> Option<Self::Item> {
-        let frame = &mut self.frame;
-        if let Some(iter) = &mut frame.iter {
-            match iter.next() {
-                None => {
-                    frame.iter = None;
-                    return if frame.ascend() { self.next() } else { None };
-                }
-                Some(curr) => {
-                    frame.descend(curr);
-                }
-            }
-        } else if frame.index == self.pattern.len() {
-            return if frame.ascend() { self.next() } else { None };
-        }
-        // early return only works if the loop after has at least one iteration
-        let mut early_return = false;
-        while frame.index < self.pattern.len() {
-            let segment = &self.pattern[frame.index];
-            frame.index += 1;
-            match segment {
-                JsonPathToken::Root => frame.current = self.root,
-                JsonPathToken::Current => { /* do nothing */ }
-                JsonPathToken::Member(key) => {
-                    if let Any::Map(map) = frame.current {
-                        frame.current = match map.get(*key) {
-                            Some(value) => value,
-                            None => {
-                                early_return = true;
-                                break;
-                            }
-                        }
-                    } else {
-                        early_return = true;
-                    }
-                }
-                JsonPathToken::Index(idx) => {
-                    if let Any::Array(array) = frame.current {
-                        let idx = if *idx < 0 {
-                            array.len() as i32 + idx
+        'outer: loop {
+            let frame = &mut self.frame;
+            if let Some(iter) = &mut frame.iter {
+                match iter.next() {
+                    None => {
+                        frame.iter = None;
+                        if frame.ascend() {
+                            continue 'outer;
                         } else {
-                            *idx
-                        } as usize;
-                        frame.current = match array.get(idx) {
-                            Some(value) => value,
-                            None => {
-                                early_return = true;
-                                break;
+                            return None;
+                        }
+                    }
+                    Some(curr) => {
+                        frame.descend(curr);
+                    }
+                }
+            } else if frame.index == self.pattern.len() {
+                if frame.ascend() {
+                    continue 'outer;
+                } else {
+                    return None;
+                }
+            }
+            let mut early_return = false;
+            while frame.index < self.pattern.len() {
+                let segment = &self.pattern[frame.index];
+                frame.index += 1;
+                match segment {
+                    JsonPathToken::Root => frame.current = self.root,
+                    JsonPathToken::Current => { /* do nothing */ }
+                    JsonPathToken::Member(key) => {
+                        if let Any::Map(map) = frame.current {
+                            frame.current = match map.get(*key) {
+                                Some(value) => value,
+                                None => {
+                                    early_return = true;
+                                    break;
+                                }
                             }
-                        };
-                    } else {
+                        } else {
+                            early_return = true;
+                        }
+                    }
+                    JsonPathToken::Index(idx) => {
+                        if let Any::Array(array) = frame.current {
+                            frame.current = match resolve_index(array.len(), *idx)
+                                .and_then(|i| array.get(i))
+                            {
+                                Some(value) => value,
+                                None => {
+                                    early_return = true;
+                                    break;
+                                }
+                            };
+                        } else {
+                            early_return = true;
+                        }
+                    }
+                    JsonPathToken::Wildcard => {
+                        if let Some(iter) = frame.current.try_iter() {
+                            frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::RecursiveDescend => {
+                        if let Some(iter) = frame.current.try_iter() {
+                            frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
+                            frame.is_descending = true;
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::Slice(from, to, by) => {
+                        if let Some(iter) =
+                            slice_iter(frame.current, *from as usize, *to as usize, *by as usize)
+                        {
+                            frame.iter = Some(iter);
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::MemberUnion(members) => {
+                        if let Some(iter) = member_union_iter(frame.current, &members) {
+                            frame.iter = Some(iter);
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::IndexUnion(indices) => {
+                        if let Some(iter) = index_union_iter(frame.current, &indices) {
+                            frame.iter = Some(iter);
+                            continue 'outer;
+                        }
                         early_return = true;
                     }
                 }
-                JsonPathToken::Wildcard => {
-                    if let Some(iter) = frame.current.try_iter() {
-                        frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::RecursiveDescend => {
-                    if let Some(iter) = frame.current.try_iter() {
-                        frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
-                        frame.is_descending = true;
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::Slice(from, to, by) => {
-                    if let Some(iter) =
-                        slice_iter(frame.current, *from as usize, *to as usize, *by as usize)
-                    {
-                        frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::MemberUnion(members) => {
-                    if let Some(iter) = member_union_iter(frame.current, &members) {
-                        frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::IndexUnion(indices) => {
-                    if let Some(iter) = index_union_iter(frame.current, &indices) {
-                        frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
+
+                if early_return {
+                    break;
                 }
             }
 
-            if early_return {
-                break;
+            if !early_return {
+                return Some(frame.current);
+            } else if frame.is_descending {
+                if let Some(iter) = frame.current.try_iter() {
+                    frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
+                    frame.is_descending = true;
+                    frame.index = frame.index.saturating_sub(1);
+                    continue 'outer;
+                }
             }
-        }
 
-        if !early_return {
-            return Some(frame.current);
-        } else if frame.is_descending {
-            if let Some(iter) = frame.current.try_iter() {
-                frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
-                frame.is_descending = true;
-                frame.index -= 1; // '..' means we're not consuming the segment in this iteration
-                return self.next();
+            if frame.iter.is_none() && !frame.ascend() {
+                return None;
             }
-        }
-
-        if frame.iter.is_none() && !frame.ascend() {
-            None // we got to the end of the evaluator
-        } else {
-            self.next()
         }
     }
 }
@@ -269,6 +284,15 @@ impl<'a> ExecutionFrame<'a> {
                 *self = *next;
                 true
             }
+        }
+    }
+}
+
+impl Drop for ExecutionFrame<'_> {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(mut frame) = next {
+            next = frame.next.take();
         }
     }
 }

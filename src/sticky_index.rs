@@ -1,7 +1,7 @@
 use crate::block::{ItemContent, ItemPtr};
 use crate::block_iter::BlockIter;
 use crate::branch::{Branch, BranchPtr};
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind};
 use crate::updates::decoder::{Decode, Decoder};
 use crate::updates::encoder::{Encode, Encoder};
 use crate::{BranchID, ClientID, OffsetKind, ReadTxn, ID};
@@ -516,7 +516,8 @@ impl Decode for IndexScope {
         let tag: u8 = decoder.read_var()?;
         match tag {
             0 => {
-                let client = ClientID::new(decoder.read_var::<u64>()?);
+                let client = ClientID::try_new(decoder.read_var::<u64>()?)
+                    .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
                 let clock = decoder.read_var()?;
                 Ok(IndexScope::Relative(ID::new(client, clock)))
             }
@@ -525,7 +526,8 @@ impl Decode for IndexScope {
                 Ok(IndexScope::Root(type_name.into()))
             }
             2 => {
-                let client = ClientID::new(decoder.read_var::<u64>()?);
+                let client = ClientID::try_new(decoder.read_var::<u64>()?)
+                    .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
                 let clock = decoder.read_var()?;
                 Ok(IndexScope::Nested(ID::new(client, clock)))
             }

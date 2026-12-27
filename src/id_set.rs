@@ -1,6 +1,6 @@
 use crate::block::{BlockRange, ClientID, ID};
 use crate::block_store::BlockStore;
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind};
 use crate::ids::{BlockSliceIter, IdMapInner, IdRanges};
 use crate::iter::TxnIterator;
 use crate::slice::BlockSlice;
@@ -10,7 +10,6 @@ use crate::updates::encoder::{Encode, Encoder};
 use crate::ReadTxn;
 use serde::de::{SeqAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use smallvec::SmallVec;
 use std::collections::btree_map::Entry;
 use std::fmt::Formatter;
 use std::hash::{Hash, Hasher};
@@ -27,7 +26,13 @@ impl Decode for Range<u32> {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
         let clock = decoder.read_ds_clock()?;
         let len = decoder.read_ds_len()?;
-        Ok(clock..(clock + len))
+        if len == 0 {
+            return Err(Error::Malformed(MalformedKind::EmptyBlock));
+        }
+        let end = clock
+            .checked_add(len)
+            .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
+        Ok(clock..end)
     }
 }
 
@@ -96,11 +101,11 @@ impl Decode for IdRanges<()> {
         // Instead let the `SmallVec` grow on push — each range consumes real bytes from the
         // decoder, so growth is bounded by the actual input length and it keeps its inline buffer
         // for the common small case. (State vector / block decoding use `try_reserve` directly.)
-        let mut ranges = SmallVec::new();
+        let mut ranges = IdRanges::new();
         for _ in 0..len {
-            ranges.push((Range::decode(decoder)?, ()));
+            ranges.insert(Range::decode(decoder)?);
         }
-        Ok(IdRanges::from_raw(ranges))
+        Ok(ranges)
     }
 }
 
@@ -360,8 +365,12 @@ impl Decode for IdSet {
         while i < client_len {
             decoder.reset_ds_cur_val();
             let client: u64 = decoder.read_var()?;
+            let client = ClientID::try_new(client)
+                .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
             let range = IdRange::decode(decoder)?;
-            set.0.clients_mut().insert(ClientID::new(client), range);
+            if !range.is_empty() {
+                set.insert_range(client, range);
+            }
             i += 1;
         }
         Ok(set)
@@ -475,8 +484,16 @@ impl DeleteSet for IdSet {
     fn try_squash_with(&mut self, store: &mut Store) {
         // try to merge deleted / gc'd items
         for (&client, range) in self.0.iter() {
-            let blocks = store.blocks.get_client_blocks_mut(client);
+            let Some(blocks) = store.blocks.get_client_mut(&client) else {
+                continue;
+            };
+            if blocks.len() == 0 {
+                continue;
+            }
             for (r, _) in range.iter().rev() {
+                if r.start >= r.end {
+                    continue;
+                }
                 // start with merging the item next to the last deleted item
                 let mut si =
                     (blocks.len() - 1).min(1 + blocks.find_index(r.end - 1).unwrap_or_default());
@@ -528,30 +545,25 @@ impl<'ds> TxnIterator for Blocks<'ds> {
     type Item = BlockSlice;
 
     fn next<T: ReadTxn>(&mut self, txn: &T) -> Option<Self::Item> {
-        if let Some(r) = self.current_range.clone() {
-            let mut block = if let Some(idx) = self.current_index.as_mut() {
-                if let Some(block) = txn
-                    .store()
-                    .blocks
-                    .get_client(&self.current_client_id?)
-                    .unwrap()
-                    .get(*idx)
-                {
-                    *idx += 1;
-                    block.as_ref().as_slice()
-                } else {
+        loop {
+            if let Some(r) = self.current_range.clone() {
+                let client_id = self.current_client_id?;
+                let Some(list) = txn.store().blocks.get_client(&client_id) else {
                     self.current_range = None;
                     self.current_index = None;
-                    return self.next(txn);
-                }
-            } else {
-                // first block for a particular client
-                let list = txn
-                    .store()
-                    .blocks
-                    .get_client(&self.current_client_id?)
-                    .unwrap();
-                if let Some(idx) = list.find_index(r.start) {
+                    self.range_iter = None;
+                    continue;
+                };
+                let mut block = if let Some(idx) = self.current_index.as_mut() {
+                    if let Some(block) = list.get(*idx) {
+                        *idx += 1;
+                        block.as_ref().as_slice()
+                    } else {
+                        self.current_range = None;
+                        self.current_index = None;
+                        continue;
+                    }
+                } else if let Some(idx) = list.find_index(r.start) {
                     let mut block = list[idx].as_slice();
                     let clock = block.clock_start();
 
@@ -564,54 +576,43 @@ impl<'ds> TxnIterator for Blocks<'ds> {
                 } else {
                     self.current_range = None;
                     self.current_index = None;
-                    return self.next(txn);
+                    continue;
+                };
+
+                // check if this is the last block for a current client
+                let clock = block.clock_start();
+                let block_len = block.len();
+                let block_end = clock.saturating_add(block_len);
+                if clock >= r.end {
+                    // move to the next range
+                    self.current_range = None;
+                    self.current_index = None;
+                    continue;
+                } else if clock < r.end && block_end > r.end {
+                    // we need to cut the last block
+                    block.trim_end(block_end - r.end);
+                    self.current_range = None;
+                    self.current_index = None;
                 }
-            };
 
-            // check if this is the last block for a current client
-            let clock = block.clock_start();
-            let block_len = block.len();
-            if clock > r.end {
-                // move to the next range
-                self.current_range = None;
-                self.current_index = None;
-                return self.next(txn);
-            } else if clock < r.end && clock + block_len > r.end {
-                // we need to cut the last block
-                block.trim_end(clock + block_len - r.end);
-                self.current_range = None;
-                self.current_index = None;
-            }
+                if block_end >= r.end {
+                    self.current_range = None;
+                    self.current_index = None;
+                }
 
-            if clock + block_len >= r.end {
-                self.current_range = None;
-                self.current_index = None;
-            }
-
-            Some(block)
-        } else {
-            let range_iter = if let Some(iter) = self.range_iter.as_mut() {
-                iter
+                return Some(block);
+            } else if let Some(iter) = self.range_iter.as_mut() {
+                if let Some((r, _)) = iter.next() {
+                    self.current_range = Some(r.clone());
+                } else {
+                    self.range_iter = None;
+                }
             } else {
                 let (client_id, range) = self.ds_iter.next()?;
                 self.current_client_id = Some(*client_id);
                 self.current_index = None;
                 self.range_iter = Some(range.inner().iter());
-                self.range_iter.as_mut().unwrap()
-            };
-            self.current_range = match range_iter.next() {
-                None => {
-                    let (client_id, range) = self.ds_iter.next()?;
-                    self.current_client_id = Some(*client_id);
-                    self.current_index = None;
-                    let mut iter = range.inner().iter();
-                    let entry = iter.next();
-                    self.range_iter = Some(iter);
-                    entry.map(|(r, _)| r.clone())
-                }
-                Some((r, _)) => Some(r.clone()),
-            };
-            return self.next(txn);
+            }
         }
     }
 }

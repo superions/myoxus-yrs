@@ -45,6 +45,24 @@ where
     }
 }
 
+#[inline]
+fn resolve_index_usize(len: usize, idx: i32) -> Option<usize> {
+    if idx >= 0 {
+        Some(idx as usize)
+    } else {
+        len.checked_sub(idx.unsigned_abs() as usize)
+    }
+}
+
+#[inline]
+fn resolve_index_u32(len: u32, idx: i32) -> Option<u32> {
+    if idx >= 0 {
+        Some(idx as u32)
+    } else {
+        len.checked_sub(idx.unsigned_abs())
+    }
+}
+
 fn slice_iter<'a, T: ReadTxn>(
     txn: &'a T,
     value: Option<Out>,
@@ -52,27 +70,31 @@ fn slice_iter<'a, T: ReadTxn>(
     to: usize,
     by: usize,
 ) -> Option<Box<dyn Iterator<Item = Out> + 'a>> {
+    if by == 0 {
+        return None;
+    }
+    let count = to.saturating_sub(from);
     match value {
         Some(Out::Any(Any::Array(array))) => {
             let iter = AnyArrayIter::new(array);
             Some(Box::new(
-                iter.skip(from).take(to - from).step_by(by).map(Out::Any),
+                iter.skip(from).take(count).step_by(by).map(Out::Any),
             ))
         }
         Some(Out::YArray(array)) => {
             let iter = array.iter(txn);
-            Some(Box::new(iter.skip(from).take(to - from).step_by(by)))
+            Some(Box::new(iter.skip(from).take(count).step_by(by)))
         }
         Some(Out::YXmlElement(xml)) => {
             let iter = xml.children(txn);
             Some(Box::new(
-                iter.skip(from).take(to - from).step_by(by).map(Out::from),
+                iter.skip(from).take(count).step_by(by).map(Out::from),
             ))
         }
         Some(Out::YXmlFragment(xml)) => {
             let iter = xml.children(txn);
             Some(Box::new(
-                iter.skip(from).take(to - from).step_by(by).map(Out::from),
+                iter.skip(from).take(count).step_by(by).map(Out::from),
             ))
         }
         _ => None,
@@ -147,48 +169,29 @@ fn index_union_iter<'a, T: ReadTxn>(
     match value {
         Some(Out::Any(Any::Array(array))) => {
             let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (array.len() as i32 + *i) as usize
-                } else {
-                    *i as usize
-                };
-                array.get(i).cloned().map(Out::Any)
+                resolve_index_usize(array.len(), *i)
+                    .and_then(|idx| array.get(idx).cloned().map(Out::Any))
             });
             Some(Box::new(iter))
         }
         Some(Out::YArray(array)) => {
             let len = array.len(txn);
-            let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (len as i32 + *i) as u32
-                } else {
-                    *i as u32
-                };
-                array.get(txn, i)
-            });
+            let iter = indices
+                .into_iter()
+                .flat_map(move |i| resolve_index_u32(len, *i).and_then(|idx| array.get(txn, idx)));
             Some(Box::new(iter))
         }
         Some(Out::YXmlFragment(xml)) => {
             let len = xml.len(txn);
             let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (len as i32 + *i) as u32
-                } else {
-                    *i as u32
-                };
-                xml.get(txn, i).map(Out::from)
+                resolve_index_u32(len, *i).and_then(|idx| xml.get(txn, idx).map(Out::from))
             });
             Some(Box::new(iter))
         }
         Some(Out::YXmlElement(xml)) => {
             let len = xml.len(txn);
             let iter = indices.into_iter().flat_map(move |i| {
-                let i = if *i < 0 {
-                    (len as i32 + *i) as u32
-                } else {
-                    *i as u32
-                };
-                xml.get(txn, i).map(Out::from)
+                resolve_index_u32(len, *i).and_then(|idx| xml.get(txn, idx).map(Out::from))
             });
             Some(Box::new(iter))
         }
@@ -222,117 +225,118 @@ where
     type Item = Out;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if let Some(iter) = &mut self.frame.iter {
-            match iter.next() {
-                None => {
-                    self.frame.iter = None;
-                    return if self.frame.ascend() {
-                        self.next()
-                    } else {
-                        None
-                    };
+        'outer: loop {
+            if let Some(iter) = &mut self.frame.iter {
+                match iter.next() {
+                    None => {
+                        self.frame.iter = None;
+                        if self.frame.ascend() {
+                            continue 'outer;
+                        } else {
+                            return None;
+                        }
+                    }
+                    Some(curr) => {
+                        self.frame.descend(curr);
+                    }
                 }
-                Some(curr) => {
-                    self.frame.descend(curr);
+            } else if self.frame.index == self.pattern.len() {
+                if self.frame.ascend() {
+                    continue 'outer;
+                } else {
+                    return None;
                 }
             }
-        } else if self.frame.index == self.pattern.len() {
-            return if self.frame.ascend() {
-                self.next()
-            } else {
-                None
-            };
-        }
-        // early return only works if the loop after has at least one iteration
-        let mut early_return = false;
-        while self.frame.index < self.pattern.len() {
-            let segment = &self.pattern[self.frame.index];
-            self.frame.index += 1;
-            match segment {
-                JsonPathToken::Root => self.frame.current = None,
-                JsonPathToken::Current => { /* do nothing */ }
-                JsonPathToken::Member(key) => {
-                    if let Some(value) = get_member(self.txn, self.frame.current.as_ref(), *key) {
-                        self.frame.current = Some(value);
-                    } else {
+            let mut early_return = false;
+            while self.frame.index < self.pattern.len() {
+                let segment = &self.pattern[self.frame.index];
+                self.frame.index += 1;
+                match segment {
+                    JsonPathToken::Root => self.frame.current = None,
+                    JsonPathToken::Current => { /* do nothing */ }
+                    JsonPathToken::Member(key) => {
+                        if let Some(value) = get_member(self.txn, self.frame.current.as_ref(), *key)
+                        {
+                            self.frame.current = Some(value);
+                        } else {
+                            early_return = true;
+                        }
+                    }
+                    JsonPathToken::Index(idx) => {
+                        if let Some(value) = get_index(self.txn, self.frame.current.as_ref(), *idx)
+                        {
+                            self.frame.current = Some(value);
+                        } else {
+                            early_return = true;
+                        }
+                    }
+                    JsonPathToken::Wildcard => {
+                        if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
+                            self.frame.iter = Some(iter);
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::RecursiveDescend => {
+                        if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
+                            self.frame.iter = Some(iter);
+                            self.frame.is_descending = true;
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::Slice(from, to, by) => {
+                        if let Some(iter) = slice_iter(
+                            self.txn,
+                            self.frame.current.clone(),
+                            *from as usize,
+                            *to as usize,
+                            *by as usize,
+                        ) {
+                            self.frame.iter = Some(iter);
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::MemberUnion(members) => {
+                        if let Some(iter) =
+                            member_union_iter(self.txn, self.frame.current.clone(), &members)
+                        {
+                            self.frame.iter = Some(iter);
+                            continue 'outer;
+                        }
+                        early_return = true;
+                    }
+                    JsonPathToken::IndexUnion(indices) => {
+                        if let Some(iter) =
+                            index_union_iter(self.txn, self.frame.current.clone(), &indices)
+                        {
+                            self.frame.iter = Some(iter);
+                            continue 'outer;
+                        }
                         early_return = true;
                     }
                 }
-                JsonPathToken::Index(idx) => {
-                    if let Some(value) = get_index(self.txn, self.frame.current.as_ref(), *idx) {
-                        self.frame.current = Some(value);
-                    } else {
-                        early_return = true;
-                    }
-                }
-                JsonPathToken::Wildcard => {
-                    if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
-                        self.frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::RecursiveDescend => {
-                    if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
-                        self.frame.iter = Some(iter);
-                        self.frame.is_descending = true;
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::Slice(from, to, by) => {
-                    if let Some(iter) = slice_iter(
-                        self.txn,
-                        self.frame.current.clone(),
-                        *from as usize,
-                        *to as usize,
-                        *by as usize,
-                    ) {
-                        self.frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::MemberUnion(members) => {
-                    if let Some(iter) =
-                        member_union_iter(self.txn, self.frame.current.clone(), &members)
-                    {
-                        self.frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
-                }
-                JsonPathToken::IndexUnion(indices) => {
-                    if let Some(iter) =
-                        index_union_iter(self.txn, self.frame.current.clone(), &indices)
-                    {
-                        self.frame.iter = Some(iter);
-                        return self.next();
-                    }
-                    early_return = true;
+
+                if early_return {
+                    break;
                 }
             }
 
-            if early_return {
-                break;
+            if !early_return {
+                return self.frame.current.clone();
+            } else if self.frame.is_descending {
+                if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
+                    self.frame.iter = Some(iter);
+                    self.frame.is_descending = true;
+                    self.frame.index = self.frame.index.saturating_sub(1);
+                    continue 'outer;
+                }
             }
-        }
 
-        if !early_return {
-            return self.frame.current.clone();
-        } else if self.frame.is_descending {
-            if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
-                self.frame.iter = Some(iter);
-                self.frame.is_descending = true;
-                self.frame.index -= 1; // '..' means we're not consuming the segment in this iteration
-                return self.next();
+            if self.frame.iter.is_none() && !self.frame.ascend() {
+                return None;
             }
-        }
-
-        if self.frame.iter.is_none() && !self.frame.ascend() {
-            None // we got to the end of the evaluator
-        } else {
-            self.next()
         }
     }
 }
@@ -356,45 +360,24 @@ fn get_member<T: ReadTxn>(txn: &T, out: Option<&Out>, key: &str) -> Option<Out> 
 fn get_index<T: ReadTxn>(txn: &T, out: Option<&Out>, idx: i32) -> Option<Out> {
     match out {
         Some(Out::YArray(array)) => {
-            let idx = if idx < 0 {
-                array.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
+            let idx = resolve_index_u32(array.len(txn), idx)?;
             array.get(txn, idx)
         }
         Some(Out::Any(Any::Array(array))) => {
-            let idx = if idx < 0 {
-                array.len() as i32 + idx
-            } else {
-                idx
-            } as usize;
+            let idx = resolve_index_usize(array.len(), idx)?;
             array.get(idx).cloned().map(Out::Any)
         }
         Some(Out::YXmlFragment(elem)) => {
-            let idx = if idx < 0 {
-                elem.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
+            let idx = resolve_index_u32(elem.len(txn), idx)?;
             elem.get(txn, idx).map(Out::from)
         }
         Some(Out::YXmlElement(elem)) => {
-            let idx = if idx < 0 {
-                elem.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
+            let idx = resolve_index_u32(elem.len(txn), idx)?;
             elem.get(txn, idx).map(Out::from)
         }
         Some(Out::UndefinedRef(array)) => {
-            // we assume it's a YMap
             let array = crate::ArrayRef::from(*array);
-            let idx = if idx < 0 {
-                array.len(txn) as i32 + idx
-            } else {
-                idx
-            } as u32;
+            let idx = resolve_index_u32(array.len(txn), idx)?;
             array.get(txn, idx)
         }
         _ => None,
@@ -450,6 +433,15 @@ impl<'a> ExecutionFrame<'a> {
                 *self = *next;
                 true
             }
+        }
+    }
+}
+
+impl Drop for ExecutionFrame<'_> {
+    fn drop(&mut self) {
+        let mut next = self.next.take();
+        while let Some(mut frame) = next {
+            next = frame.next.take();
         }
     }
 }

@@ -57,22 +57,30 @@ impl<'a> JsonPath<'a> {
                     let start = i;
                     let mut slice = &path[i..];
                     let mut quote_start = false;
-                    let mut nesting = 1;
+                    let mut nesting = 1usize;
+                    let mut closed = false;
                     for c in iter.by_ref() {
                         i += c.len_utf8();
-                        if c == '[' {
-                            nesting += 1;
-                        }
-                        if c == ']' {
-                            nesting -= 1;
-                            if nesting == 0 && !quote_start {
-                                slice = &slice[..(i - start - 1)];
-                                break;
-                            }
-                        }
                         if c == '\'' {
                             quote_start = !quote_start;
+                        } else if !quote_start {
+                            if c == '[' {
+                                nesting += 1;
+                            } else if c == ']' {
+                                nesting -= 1;
+                                if nesting == 0 {
+                                    slice = &slice[..(i - start - 1)];
+                                    closed = true;
+                                    break;
+                                }
+                            }
                         }
+                    }
+                    if !closed {
+                        return Err(ParseError::InvalidJsonPath(format!(
+                            "unclosed bracket `[` in path: `{}`",
+                            path
+                        )));
                     }
                     if slice == "*" {
                         // '[*]' => wildcard operator
@@ -100,6 +108,12 @@ impl<'a> JsonPath<'a> {
                             .next()
                             .and_then(|s| u32::from_str(s).ok())
                             .unwrap_or(1);
+                        if by == 0 {
+                            return Err(ParseError::InvalidJsonPath(format!(
+                                "slice step cannot be 0 in path: `{}`",
+                                path
+                            )));
+                        }
                         tokens.push(JsonPathToken::Slice(start, end, by));
                     } else if slice.contains(',') {
                         // either member union ['a','b','c'] or index union [1, 2, 3]
@@ -107,7 +121,7 @@ impl<'a> JsonPath<'a> {
                         let mut i = subslices.into_iter();
                         if let Some(n) = i.next() {
                             let mut n = n.trim();
-                            if n.starts_with('\'') && n.ends_with('\'') {
+                            if n.len() >= 2 && n.starts_with('\'') && n.ends_with('\'') {
                                 // member union
                                 let mut members = Vec::new();
                                 while {
@@ -116,7 +130,10 @@ impl<'a> JsonPath<'a> {
                                         None => false,
                                         Some(member) => {
                                             n = member.trim();
-                                            if n.starts_with('\'') && n.ends_with('\'') {
+                                            if n.len() >= 2
+                                                && n.starts_with('\'')
+                                                && n.ends_with('\'')
+                                            {
                                                 true
                                             } else {
                                                 return Err(ParseError::InvalidJsonPath(format!(
@@ -147,7 +164,7 @@ impl<'a> JsonPath<'a> {
                                 tokens.push(JsonPathToken::IndexUnion(indices))
                             }
                         }
-                    } else if slice.starts_with('\'') && slice.ends_with('\'') {
+                    } else if slice.len() >= 2 && slice.starts_with('\'') && slice.ends_with('\'') {
                         // "['name with spaces']" => field name with spaces
                         let member = &slice[1..slice.len() - 1];
                         tokens.push(JsonPathToken::Member(member));

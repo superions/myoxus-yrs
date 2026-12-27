@@ -76,15 +76,7 @@ impl Observable for MapRef {
 
 impl ToJson for MapRef {
     fn to_json<T: ReadTxn>(&self, txn: &T) -> Any {
-        let inner = self.0;
-        let mut res = HashMap::new();
-        for (key, item) in inner.map.iter() {
-            if !item.is_deleted() {
-                let last = item.content.get_last().unwrap_or(Out::Any(Any::Null));
-                res.insert(key.to_string(), last.to_json(txn));
-            }
-        }
-        Any::from(res)
+        crate::out::out_to_json(&Out::YMap(self.clone()), txn)
     }
 }
 
@@ -128,15 +120,10 @@ impl AsPrelim for MapRef {
     type Prelim = MapPrelim;
 
     fn as_prelim<T: ReadTxn>(&self, txn: &T) -> Self::Prelim {
-        let mut prelim = HashMap::with_capacity(self.len(txn) as usize);
-        for (key, &ptr) in self.0.map.iter() {
-            if !ptr.is_deleted() {
-                if let Ok(value) = Out::try_from(ptr) {
-                    prelim.insert(key.clone(), value.as_prelim(txn));
-                }
-            }
+        match crate::out::out_as_prelim(&Out::YMap(self.clone()), txn) {
+            In::Map(prelim) => prelim,
+            _ => unreachable!(),
         }
-        MapPrelim(prelim)
     }
 }
 
@@ -413,12 +400,12 @@ where
     type Item = (&'a str, Out);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, item) = self.0.next()?;
-        if let Some(content) = item.content.get_last() {
-            Some((key, content))
-        } else {
-            self.next()
+        for (key, item) in self.0.by_ref() {
+            if let Some(content) = item.content.get_last() {
+                return Some((key, content));
+            }
         }
+        None
     }
 }
 
@@ -438,12 +425,14 @@ impl<'a, T: ReadTxn> Iterator for MapIntoIter<'a, T> {
     type Item = (Arc<str>, Out);
 
     fn next(&mut self) -> Option<Self::Item> {
-        let (key, item) = self.entries.next()?;
-        if let Some(content) = item.content.get_last() {
-            Some((key, content))
-        } else {
-            self.next()
+        for (key, item) in self.entries.by_ref() {
+            if !item.is_deleted() {
+                if let Some(content) = item.content.get_last() {
+                    return Some((key, content));
+                }
+            }
         }
+        None
     }
 }
 

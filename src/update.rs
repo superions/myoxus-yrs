@@ -829,7 +829,7 @@ impl Decode for Update {
         // read blocks
         let clients_len: u32 = decoder.read_var()?;
         let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
-        clients.try_reserve(clients_len as usize)?;
+        clients.try_reserve((clients_len as usize).min(1024))?;
 
         let mut blocks = BlockSet { clients };
         for _ in 0..clients_len {

@@ -1,5 +1,5 @@
 use crate::block::ClientID;
-use crate::encoding::read::Error;
+use crate::encoding::read::{Error, MalformedKind};
 use crate::updates::decoder::{Decode, Decoder};
 use crate::updates::encoder::{Encode, Encoder};
 use crate::utils::client_hasher::ClientHasher;
@@ -122,12 +122,14 @@ impl Decode for StateVector {
         // allocation bomb into a recoverable decode error instead of an abort. Mirrors the
         // `try_reserve` pattern already used for blocks in `Update::decode`.
         let mut sv = HashMap::with_hasher(BuildHasherDefault::default());
-        sv.try_reserve(len)?;
+        sv.try_reserve(len.min(1024))?;
         let mut i = 0;
         while i < len {
             let client: u64 = decoder.read_var()?;
+            let client = ClientID::try_new(client)
+                .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
             let clock = decoder.read_var()?;
-            sv.insert(ClientID::new(client), clock);
+            sv.insert(client, clock);
             i += 1;
         }
         Ok(StateVector(sv))
@@ -136,8 +138,16 @@ impl Decode for StateVector {
 
 impl Encode for StateVector {
     fn encode<E: Encoder>(&self, encoder: &mut E) {
-        encoder.write_var(self.len());
-        for (&client, &clock) in self.iter() {
+        // Canonical deterministic ordering (descending ClientID, matching Yjs/Update client
+        // order) and omitting zero-clock entries so equal state vectors encode identically.
+        let mut entries: Vec<(ClientID, u32)> = self
+            .iter()
+            .filter(|(_, &clock)| clock > 0)
+            .map(|(&client, &clock)| (client, clock))
+            .collect();
+        entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
+        encoder.write_var(entries.len());
+        for (client, clock) in entries {
             encoder.write_var(client.get());
             encoder.write_var(clock);
         }
