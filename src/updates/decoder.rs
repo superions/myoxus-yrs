@@ -4,6 +4,69 @@ use std::convert::TryFrom;
 use crate::*;
 use std::sync::Arc;
 
+/// Configurable resource and strictness limits for decoding untrusted Yjs wire payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DecodeLimits {
+    /// Maximum nesting depth of [`Any`] containers (`Array` / `Map`).
+    pub max_depth: usize,
+    /// Maximum number of distinct client entries in an update, state vector, or delete set.
+    pub max_clients: usize,
+    /// Maximum total number of blocks decoded in an update.
+    pub max_blocks: usize,
+    /// Maximum total number of ranges decoded in a delete set.
+    pub max_delete_ranges: usize,
+    /// Maximum byte length of any single decoded string.
+    pub max_string_bytes: usize,
+    /// Maximum byte length of any single decoded binary buffer.
+    pub max_binary_bytes: usize,
+    /// Maximum total number of entries decoded inside an [`Any`] value or `Any`/`JSON` block.
+    pub max_any_entries: usize,
+    /// Maximum total decoded elements across RLE/stream decoders.
+    pub max_decoded_elements: usize,
+    /// When `true`, reject payloads that contain unconsumed trailing bytes after decoding.
+    pub reject_trailing_bytes: bool,
+}
+
+impl Default for DecodeLimits {
+    fn default() -> Self {
+        Self {
+            max_depth: Any::DEFAULT_MAX_DEPTH,
+            max_clients: 100_000,
+            max_blocks: 1_000_000,
+            max_delete_ranges: 1_000_000,
+            max_string_bytes: 64 * 1024 * 1024,
+            max_binary_bytes: 64 * 1024 * 1024,
+            max_any_entries: 1_000_000,
+            max_decoded_elements: 10_000_000,
+            reject_trailing_bytes: false,
+        }
+    }
+}
+
+impl DecodeLimits {
+    /// Preset with all numeric limits disabled (`usize::MAX`) and trailing bytes allowed.
+    /// Use only for trusted local storage.
+    pub const fn unlimited() -> Self {
+        Self {
+            max_depth: usize::MAX,
+            max_clients: usize::MAX,
+            max_blocks: usize::MAX,
+            max_delete_ranges: usize::MAX,
+            max_string_bytes: usize::MAX,
+            max_binary_bytes: usize::MAX,
+            max_any_entries: usize::MAX,
+            max_decoded_elements: usize::MAX,
+            reject_trailing_bytes: false,
+        }
+    }
+
+    /// Returns a copy of these limits with `reject_trailing_bytes` set to `strict`.
+    pub const fn with_reject_trailing_bytes(mut self, strict: bool) -> Self {
+        self.reject_trailing_bytes = strict;
+        self
+    }
+}
+
 /// A trait that can be implemented by any other type in order to support lib0 decoding capability.
 pub trait Decode: Sized {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error>;
@@ -31,28 +94,28 @@ pub trait Decoder: Read {
     /// Reset the value of current delete set state.
     fn reset_ds_cur_val(&mut self);
 
-    /// Read next [DeleteSet] clock value.
+    /// Read next [crate::IdSet] clock value.
     fn read_ds_clock(&mut self) -> Result<u32, Error>;
 
-    /// Read the number of clients stored in encoded [DeleteSet].
+    /// Read the number of clients stored in encoded [crate::IdSet].
     fn read_ds_len(&mut self) -> Result<u32, Error>;
 
-    /// Read left origin of a currently decoded [Block].
+    /// Read left origin of a currently decoded `Block`.
     fn read_left_id(&mut self) -> Result<ID, Error>;
 
-    /// Read right origin of a currently decoded [Block].
+    /// Read right origin of a currently decoded `Block`.
     fn read_right_id(&mut self) -> Result<ID, Error>;
 
     /// Read currently decoded client identifier.
     fn read_client(&mut self) -> Result<ClientID, Error>;
 
-    /// Read info bit flags of a currently decoded [Block].
+    /// Read info bit flags of a currently decoded `Block`.
     fn read_info(&mut self) -> Result<u8, Error>;
 
-    /// Read bit flags determining type of parent of a currently decoded [Block].
+    /// Read bit flags determining type of parent of a currently decoded `Block`.
     fn read_parent_info(&mut self) -> Result<bool, Error>;
 
-    /// Read type ref info of a currently decoded [Block] parent.
+    /// Read type ref info of a currently decoded `Block` parent.
     fn read_type_ref(&mut self) -> Result<u8, Error>;
 
     /// Read length parameter.
@@ -71,6 +134,28 @@ pub trait Decoder: Read {
 
     /// Consume a rest of the decoded buffer data and return it without parsing.
     fn read_to_end(&mut self) -> Result<&[u8], Error>;
+
+    /// Decode an [`Any`] value enforcing the provided [`DecodeLimits`].
+    fn read_any_with_limits(&mut self, limits: &DecodeLimits) -> Result<Any, Error>
+    where
+        Self: Sized,
+    {
+        Any::decode_with_limits(self, limits)
+    }
+
+    /// Decode a JSON/embedded [`Any`] value enforcing the provided [`DecodeLimits`].
+    fn read_json_with_limits(&mut self, limits: &DecodeLimits) -> Result<Any, Error>
+    where
+        Self: Sized,
+    {
+        let src = self.read_string()?;
+        if src.len() > limits.max_string_bytes {
+            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+        }
+        let val = Any::from_json(src)?;
+        val.check_limits(limits)?;
+        Ok(val)
+    }
 }
 
 /// Version 1 of lib0 decoder.
@@ -81,6 +166,12 @@ pub struct DecoderV1<'a> {
 impl<'a> DecoderV1<'a> {
     pub fn new(cursor: Cursor<'a>) -> Self {
         DecoderV1 { cursor }
+    }
+
+    /// Returns `true` if unconsumed bytes remain in the underlying input buffer.
+    #[inline]
+    pub fn has_trailing_bytes(&self) -> bool {
+        self.cursor.has_content()
     }
 
     fn read_id(&mut self) -> Result<ID, Error> {
@@ -261,6 +352,12 @@ impl<'a> DecoderV2<'a> {
         })
     }
 
+    /// Returns `true` if unconsumed bytes remain in the underlying tail buffer.
+    #[inline]
+    pub fn has_trailing_bytes(&self) -> bool {
+        self.cursor.has_content()
+    }
+
     #[inline]
     fn charge_element(&mut self) -> Result<(), Error> {
         if self.decoded_elements >= self.element_limit {
@@ -416,6 +513,16 @@ impl<'a> Decoder for DecoderV2<'a> {
     #[inline]
     fn read_to_end(&mut self) -> Result<&[u8], Error> {
         Ok(&self.cursor.buf[self.cursor.next..])
+    }
+
+    fn read_any_with_limits(&mut self, limits: &DecodeLimits) -> Result<Any, Error> {
+        self.charge_element()?;
+        Any::decode_with_limits(&mut self.cursor, limits)
+    }
+
+    fn read_json_with_limits(&mut self, limits: &DecodeLimits) -> Result<Any, Error> {
+        self.charge_element()?;
+        Any::decode_with_limits(&mut self.cursor, limits)
     }
 }
 
@@ -596,7 +703,7 @@ mod test {
         // continuation bytes which never terminate, or terminate after exceeding usize bounds
         for len in 1..40 {
             let mut buf = vec![0x00];
-            buf.extend(std::iter::repeat(0xFF).take(len));
+            buf.extend(std::iter::repeat_n(0xFF, len));
             assert!(
                 Update::decode_v2(&buf).is_err(),
                 "unterminated, {len} bytes"

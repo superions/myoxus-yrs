@@ -23,7 +23,11 @@ struct SquashBlockRange {
     gc_block: bool,
 }
 
+// SAFETY: `ClientBlockList` is exclusively accessed through `Store`, which is guarded by
+// `RwLock` (sync transactions). Individual `UnsafeCell<Block>` entries are only mutated under
+// the write lock and never shared across threads unsynchronized.
 unsafe impl Send for ClientBlockList {}
+// SAFETY: See `Send` invariant above; all interior `UnsafeCell<Block>` access is synchronized by `Store`.
 unsafe impl Sync for ClientBlockList {}
 
 impl ClientBlockList {
@@ -51,6 +55,7 @@ impl ClientBlockList {
             return None;
         }
         let last_idx = self.inner.len() - 1;
+        // SAFETY: `last_idx < self.inner.len()` and `Store` holds a transaction lock preventing concurrent mutation.
         let (last_start, last_end) = unsafe { &*self.inner[last_idx].get() }.clock_range();
         if clock > last_end {
             return None;
@@ -62,6 +67,7 @@ impl ClientBlockList {
         let mut right = last_idx;
         while left < right {
             let mid = left + (right - left) / 2;
+            // SAFETY: `mid < last_idx < self.inner.len()` and `Store` holds a transaction lock preventing concurrent mutation.
             let (start, end) = unsafe { &*self.inner[mid].get() }.clock_range();
             if clock < start {
                 right = mid;
@@ -149,8 +155,8 @@ impl ClientBlockList {
                     }
                     let mut extended = false;
                     match squash_intervals.last_mut() {
-                        Some(last_range) if last_range.gc_block => {
-                            if last_range.range.start - 1 == right_index {
+                        Some(last_range) if last_range.gc_block
+                            && last_range.range.start - 1 == right_index => {
                                 let end_gc = match r[last_range.range.end - right_index].get_mut() {
                                     Block::GC(gc) => *gc,
                                     _ => unreachable!(),
@@ -164,7 +170,6 @@ impl ClientBlockList {
                                     extended = true;
                                 }
                             }
-                        }
                         _ => {}
                     }
 
@@ -227,7 +232,7 @@ impl ClientBlockList {
                         if let TypePtr::Branch(mut parent) = right.parent {
                             if let Some(e) = parent.map.get_mut(key) {
                                 if right == *e {
-                                    *e = ItemPtr::from(left);
+                                    *e = left;
                                 }
                             }
                         }
@@ -261,7 +266,7 @@ impl ClientBlockList {
                     if let Some(parent_sub) = &right.parent_sub {
                         if let Some(mut parent) = right.parent.as_branch().copied() {
                             if let Some(e) = parent.map.get_mut(parent_sub) {
-                                if &**e == &**right {
+                                if **e == **right {
                                     *e = left.as_item().unwrap(); // already confirmed they're the same_type
                                 }
                             }
@@ -287,6 +292,8 @@ impl Index<usize> for ClientBlockList {
     type Output = Block;
 
     fn index(&self, index: usize) -> &Self::Output {
+        // SAFETY: Indexing borrows `&self` under an active transaction lock on `Store`;
+        // bounds are checked by `self.inner[index]`.
         unsafe { &*self.inner[index].get() }
     }
 }
@@ -335,6 +342,7 @@ impl BlockStore {
         id.clock >= self.get_clock(&id.client) || self.skips.contains(id)
     }
 
+    #[allow(dead_code)]
     pub fn contains(&self, id: &ID) -> bool {
         if let Some(clients) = self.clients.get(&id.client) {
             id.clock < clients.clock()
@@ -372,6 +380,7 @@ impl BlockStore {
                         let mut index = list
                             .find_index(clock_start)
                             .expect("BlockStore::push target clock not found");
+                        // SAFETY: `self` is borrowed exclusively (`&mut self`) and `index` came from `find_index`.
                         let skip_range = match unsafe { &*list.inner[index].get() } {
                             Block::Skip(skip) => *skip,
                             other => panic!(
@@ -525,7 +534,7 @@ impl BlockStore {
     pub(crate) fn get_client_blocks_mut(&mut self, client: ClientID) -> &mut ClientBlockList {
         self.clients
             .entry(client)
-            .or_insert_with(ClientBlockList::default)
+            .or_default()
     }
 
     /// Given block pointer, tries to split it, returning a true, if block was split in result of
@@ -536,7 +545,7 @@ impl BlockStore {
         offset: u32,
         encoding: OffsetKind,
     ) -> Option<ItemPtr> {
-        let id = block.id().clone();
+        let id = *block.id();
         let blocks = self.clients.get_mut(&id.client)?;
         let index = blocks.find_index(id.clock)?;
         let mut right = block.splice(offset, encoding, self.offset_kind)?;
@@ -636,16 +645,14 @@ mod test {
         text.insert(&mut doc.transact_mut(), 0, "hello");
 
         let mut dup_update = Update::new();
-        dup_update.blocks.add_block(Block::Item(
-            Item::new(
+        dup_update.blocks.add_block(crate::update::WireBlock::Item(
+            crate::update::WireItem::new(
                 ID::new(ClientID::new(1), 0),
                 None,
                 None,
+                crate::update::WireParent::Named("t".into()),
                 None,
-                None,
-                TypePtr::Named("t".into()),
-                None,
-                ItemContent::String("xxxxx".into()),
+                crate::update::WireContent::String("xxxxx".into()),
             )
             .unwrap(),
         ));

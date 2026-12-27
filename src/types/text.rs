@@ -1,4 +1,4 @@
-use crate::block::{Block, EmbedPrelim, Item, ItemContent, ItemPosition, ItemPtr, Prelim, Unused};
+use crate::block::{EmbedPrelim, Item, ItemContent, ItemPosition, ItemPtr, Prelim, Unused};
 use crate::transaction::TransactionMut;
 use crate::types::{
     AsPrelim, Attrs, Branch, BranchPtr, DefaultPrelim, Delta, Out, Path, RootRef, SharedRef,
@@ -14,7 +14,7 @@ use std::ops::{Deref, DerefMut};
 
 /// A shared data type used for collaborative text editing. It enables multiple users to add and
 /// remove chunks of text in efficient manner. This type is internally represented as a mutable
-/// double-linked list of text chunks - an optimization occurs during [Transaction::commit], which
+/// double-linked list of text chunks - an optimization occurs during [crate::TransactionMut::commit], which
 /// allows to squash multiple consecutively inserted characters together as a single chunk of text
 /// even between transaction boundaries in order to preserve more efficient memory model.
 ///
@@ -104,6 +104,8 @@ impl crate::Quotable for TextRef {}
 impl AsRef<XmlTextRef> for TextRef {
     #[inline]
     fn as_ref(&self) -> &XmlTextRef {
+        // SAFETY: Both `TextRef` and `XmlTextRef` are `#[repr(transparent)]` wrappers around
+        // `BranchPtr`, so `&TextRef` and `&XmlTextRef` have identical layout and alignment.
         unsafe { std::mem::transmute(self) }
     }
 }
@@ -126,7 +128,7 @@ impl GetString for TextRef {
                     s.push_str(item_string);
                 }
             }
-            start = item.right.clone();
+            start = item.right;
         }
         s
     }
@@ -136,7 +138,7 @@ impl TryFrom<ItemPtr> for TextRef {
     type Error = ItemPtr;
 
     fn try_from(value: ItemPtr) -> Result<Self, Self::Error> {
-        if let Some(branch) = value.clone().as_branch() {
+        if let Some(branch) = value.as_branch() {
             Ok(TextRef::from(branch))
         } else {
             Err(value)
@@ -541,7 +543,7 @@ where
     fn pack_str(&mut self) {
         if !self.buf.is_empty() {
             let attrs = self.attrs_boxed();
-            let mut buf = std::mem::replace(&mut self.buf, String::new());
+            let mut buf = std::mem::take(&mut self.buf);
             buf.shrink_to_fit();
             let change = if let Some(ychange) = self.curr_ychange.take() {
                 Some((self.compute_ychange)(ychange))
@@ -664,12 +666,11 @@ where
                             self.ops.push(Diff::new(value, attrs));
                         }
                     }
-                    ItemContent::Format(key, value) => {
-                        if seen(hi, item) {
+                    ItemContent::Format(key, value)
+                        if seen(hi, item) => {
                             self.pack_str();
                             update_current_attributes(&mut self.curr_attrs, key, value.as_ref());
                         }
-                    }
                     _ => {}
                 }
             } else if let Some(end) = end {
@@ -709,7 +710,7 @@ fn insert<P: Prelim>(
     minimize_attr_changes(pos, &attributes);
     let negated_attrs = insert_attributes(branch, txn, pos, attributes);
 
-    let item = if let Some(item) = txn.create_item(&pos, value, None) {
+    let item = if let Some(item) = txn.create_item(pos, value, None) {
         pos.right = Some(item);
         pos.forward();
         Some(item)
@@ -755,7 +756,7 @@ fn find_position(this: BranchPtr, txn: &mut TransactionMut, index: u32) -> Optio
                     if let Any::Null = value.as_ref() {
                         format_ptrs.remove(key);
                     } else {
-                        format_ptrs.insert(key.clone(), pos.right.clone());
+                        format_ptrs.insert(key.clone(), pos.right);
                     }
                 }
                 _ => {
@@ -804,7 +805,7 @@ fn find_position(this: BranchPtr, txn: &mut TransactionMut, index: u32) -> Optio
 fn remove(txn: &mut TransactionMut, pos: &mut ItemPosition, len: u32) {
     let encoding = txn.store().offset_kind;
     let mut remaining = len;
-    let start = pos.right.clone();
+    let start = pos.right;
     let start_attrs = pos.current_attrs.clone();
     while let Some(item) = pos.right.as_deref() {
         if remaining == 0 {
@@ -861,13 +862,7 @@ fn remove(txn: &mut TransactionMut, pos: &mut ItemPosition, len: u32) {
 }
 
 fn is_valid_target(item: ItemPtr) -> bool {
-    if item.is_deleted() {
-        true
-    } else if let ItemContent::Format(_, _) = &item.content {
-        true
-    } else {
-        false
-    }
+    item.is_deleted() || matches!(&item.content, ItemContent::Format(_, _))
 }
 
 fn insert_format(
@@ -982,10 +977,10 @@ fn insert_attributes(
             let parent = this.into();
             let item = Item::new(
                 ID::new(client_id, store.blocks.get_clock(&client_id)),
-                pos.left.clone(),
+                pos.left,
                 pos.left.map(|ptr| ptr.last_id()),
-                pos.right.clone(),
-                pos.right.map(|ptr| ptr.id().clone()),
+                pos.right,
+                pos.right.map(|ptr| *ptr.id()),
                 parent,
                 None,
                 ItemContent::Format(k, v.into()),
@@ -1030,10 +1025,10 @@ fn insert_negated_attributes(
         let parent = this.into();
         let item = Item::new(
             ID::new(client_id, store.blocks.get_clock(&client_id)),
-            pos.left.clone(),
+            pos.left,
             pos.left.map(|ptr| ptr.last_id()),
-            pos.right.clone(),
-            pos.right.map(|ptr| ptr.id().clone()),
+            pos.right,
+            pos.right.map(|ptr| *ptr.id()),
             parent,
             None,
             ItemContent::Format(k, v.into()),
@@ -1061,13 +1056,13 @@ fn clean_format_gap(
             }
             _ => {}
         }
-        end = item.right.clone();
+        end = item.right;
     }
 
     let mut cleanups = 0;
     while start != end {
         if let Some(item) = start.as_deref() {
-            let right = item.right.clone();
+            let right = item.right;
             if !item.is_deleted() {
                 if let ItemContent::Format(key, value) = &item.content {
                     let e = end_attrs.get(key).unwrap_or(&Any::Null);
@@ -1200,7 +1195,7 @@ pub enum ChangeKind {
     Removed,
 }
 
-/// Event generated by [Text::observe] method. Emitted during transaction commit phase.
+/// Event generated by [crate::Observable::observe] method. Emitted during transaction commit phase.
 pub struct TextEvent {
     pub(crate) current_target: BranchPtr,
     target: TextRef,
@@ -1209,7 +1204,7 @@ pub struct TextEvent {
 
 impl TextEvent {
     pub(crate) fn new(branch_ref: BranchPtr) -> Self {
-        let current_target = branch_ref.clone();
+        let current_target = branch_ref;
         let target = TextRef::from(branch_ref);
         TextEvent {
             target,
@@ -1484,14 +1479,16 @@ impl Prelim for TextPrelim {
     }
 }
 
-impl Into<EmbedPrelim<TextPrelim>> for TextPrelim {
+impl From<TextPrelim> for EmbedPrelim<TextPrelim> {
     #[inline]
-    fn into(self) -> EmbedPrelim<TextPrelim> {
-        EmbedPrelim::Shared(self)
+    fn from(val: TextPrelim) -> Self {
+        EmbedPrelim::Shared(val)
     }
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
+#[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
 mod test {
     use crate::block::{ClientID, ItemContent};
     use crate::doc::{OffsetKind, Options};
@@ -1511,6 +1508,7 @@ mod test {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    #[cfg(feature = "sync")]
     use std::time::Duration;
 
     #[test]
@@ -1668,8 +1666,8 @@ mod test {
 
         let d2_sv = t2.state_vector().encode_v1();
         let d1_sv = t1.state_vector().encode_v1();
-        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(&d2_sv.as_slice()).unwrap());
-        let u2 = t2.encode_diff_v1(&StateVector::decode_v1(&d1_sv.as_slice()).unwrap());
+        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(d2_sv.as_slice()).unwrap());
+        let u2 = t2.encode_diff_v1(&StateVector::decode_v1(d1_sv.as_slice()).unwrap());
         t1.apply_update(Update::decode_v1(u2.as_slice()).unwrap())
             .unwrap();
         t2.apply_update(Update::decode_v1(u1.as_slice()).unwrap())
@@ -1696,7 +1694,7 @@ mod test {
         let mut t2 = d2.transact_mut();
 
         let d2_sv = t2.state_vector().encode_v1();
-        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(&d2_sv.as_slice()).unwrap());
+        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(d2_sv.as_slice()).unwrap());
         t2.apply_update(Update::decode_v1(u1.as_slice()).unwrap())
             .unwrap();
 
@@ -1711,8 +1709,8 @@ mod test {
 
         let d2_sv = t2.state_vector().encode_v1();
         let d1_sv = t1.state_vector().encode_v1();
-        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(&d2_sv.as_slice()).unwrap());
-        let u2 = t2.encode_diff_v1(&StateVector::decode_v1(&d1_sv.as_slice()).unwrap());
+        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(d2_sv.as_slice()).unwrap());
+        let u2 = t2.encode_diff_v1(&StateVector::decode_v1(d1_sv.as_slice()).unwrap());
 
         t1.apply_update(Update::decode_v1(u2.as_slice()).unwrap())
             .unwrap();
@@ -1842,8 +1840,8 @@ mod test {
 
         let sv1 = t1.state_vector().encode_v1();
         let sv2 = t2.state_vector().encode_v1();
-        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(&sv2.as_slice()).unwrap());
-        let u2 = t2.encode_diff_v1(&StateVector::decode_v1(&sv1.as_slice()).unwrap());
+        let u1 = t1.encode_diff_v1(&StateVector::decode_v1(sv2.as_slice()).unwrap());
+        let u2 = t2.encode_diff_v1(&StateVector::decode_v1(sv1.as_slice()).unwrap());
 
         t1.apply_update(Update::decode_v1(u2.as_slice()).unwrap())
             .unwrap();
@@ -2124,7 +2122,7 @@ mod test {
 
             assert_eq!(txt1.get_string(&d1.transact()), "zb".to_string());
             assert_eq!(
-                txt1.diff(&mut d1.transact_mut(), YChange::identity),
+                txt1.diff(&d1.transact_mut(), YChange::identity),
                 vec![Diff::new("zb".into(), Some(Box::new(a.clone())))]
             );
             assert_eq!(delta1.swap(None), expected);
@@ -2149,7 +2147,7 @@ mod test {
 
             assert_eq!(txt1.get_string(&d1.transact()), "yzb".to_string());
             assert_eq!(
-                txt1.diff(&mut d1.transact_mut(), YChange::identity),
+                txt1.diff(&d1.transact_mut(), YChange::identity),
                 vec![
                     Diff::new("y".into(), None),
                     Diff::new("zb".into(), Some(Box::new(a.clone())))
@@ -2181,7 +2179,7 @@ mod test {
 
             assert_eq!(txt1.get_string(&d1.transact()), "yzb".to_string());
             assert_eq!(
-                txt1.diff(&mut d1.transact_mut(), YChange::identity),
+                txt1.diff(&d1.transact_mut(), YChange::identity),
                 vec![
                     Diff::new("yz".into(), None),
                     Diff::new("b".into(), Some(Box::new(a.clone())))
@@ -2240,8 +2238,8 @@ mod test {
                 Diff::new(embed.clone().into(), a2),
                 Diff::new("b".into(), a1.clone()),
             ];
-            let mut txn = d1.transact_mut();
-            assert_eq!(txt1.diff(&mut txn, YChange::identity), expected);
+            let txn = d1.transact_mut();
+            assert_eq!(txt1.diff(&txn, YChange::identity), expected);
 
             let update_v1 = txn.encode_state_as_update_v1(&StateVector::default());
             let update_v2 = txn.encode_state_as_update_v2(&StateVector::default());
@@ -2362,7 +2360,7 @@ mod test {
         let attrs2 = Attrs::from([("a".into(), "a".into()), ("b".into(), "b".into())]);
         txt.insert_with_attributes(&mut txn, 3, "def", attrs2.clone());
 
-        let diff = txt.diff(&mut txn, YChange::identity);
+        let diff = txt.diff(&txn, YChange::identity);
         let expected = vec![
             Diff::new("abc".into(), Some(Box::new(attrs1))),
             Diff::new("def".into(), Some(Box::new(attrs2))),
@@ -2514,7 +2512,7 @@ mod test {
             Diff::new("c".into(), Some(Box::new(attrs.clone()))),
         ];
 
-        assert!(txt.diff(&mut txn, YChange::identity).eq(&expect))
+        assert!(txt.diff(&txn, YChange::identity).eq(&expect))
     }
 
     #[test]

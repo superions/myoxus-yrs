@@ -9,7 +9,7 @@ use thiserror::Error;
 
 use crate::block::{EmbedPrelim, ItemContent, ItemPtr, Prelim};
 use crate::iter::{
-    AsIter, BlockIter, BlockIterator, BlockSliceIterator, IntoBlockIter, RangeIter, TxnIterator,
+    AsIter, BlockIter, BlockIterator, BlockSliceIterator, IntoBlockIter, RangeIter,
     Values,
 };
 use crate::types::{AsPrelim, Branch, BranchPtr, Out, Path, SharedRef, TypeRef};
@@ -30,12 +30,12 @@ use crate::{
 /// can be done via either:
 ///
 /// - [Map::link] to pick a reference to key-value entry of map. As entry is being updated, so will
-/// be the referenced value.
-/// - [Array::quote] to take a reference to a consecutive range of array's elements. Any elements
-/// inserted in an originally quoted range will later on appear when [WeakRef::unquote] is called.
-/// - [Text::quote] to take a reference to a slice of text. When materialized, quoted slice will
-/// contain any changes that happened within the quoted slice. It will also contain formatting
-/// information about the quotation.
+///   be the referenced value.
+/// - [crate::Quotable::quote] to take a reference to a consecutive range of array's elements. Any elements
+///   inserted in an originally quoted range will later on appear when [WeakRef::unquote] is called.
+/// - [crate::Quotable::quote] to take a reference to a slice of text. When materialized, quoted slice will
+///   contain any changes that happened within the quoted slice. It will also contain formatting
+///   information about the quotation.
 ///
 /// [WeakPrelim] can be used like any preliminary type (ie. inserted into array, map or as embedded
 /// value in text), producing [WeakRef] in a result. [WeakRef] can be also cloned and converted back
@@ -285,7 +285,7 @@ where
     pub fn try_deref_value<T: ReadTxn>(&self, txn: &T) -> Option<Out> {
         let source = self.try_source()?;
         let item = source.quote_start.get_item(txn);
-        let last = item.to_iter().last()?;
+        let last = item.to_iter().last_right()?;
         if last.is_deleted() {
             None
         } else {
@@ -334,20 +334,20 @@ impl<P> WeakPrelim<P> {
         let source = Arc::new(LinkSource::new(start, end));
         WeakPrelim {
             source,
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
     pub(crate) fn with_source(source: Arc<LinkSource>) -> Self {
         WeakPrelim {
             source,
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
 
     pub fn into_inner(&self) -> WeakPrelim<BranchPtr> {
         WeakPrelim {
             source: self.source.clone(),
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
 
@@ -409,7 +409,7 @@ impl<P: AsRef<Branch>> From<WeakRef<P>> for WeakPrelim<P> {
         if let TypeRef::WeakLink(source) = &branch.type_ref {
             WeakPrelim {
                 source: source.clone(),
-                _marker: PhantomData::default(),
+                _marker: PhantomData,
             }
         } else {
             panic!("Defect: WeakRef's underlying branch is not matching expected weak ref.")
@@ -446,9 +446,9 @@ impl<P: SharedRef> From<WeakPrelim<BranchPtr>> for WeakPrelim<P> {
     }
 }
 
-impl<P> Into<EmbedPrelim<WeakPrelim<P>>> for WeakPrelim<P> {
-    fn into(self) -> EmbedPrelim<WeakPrelim<P>> {
-        EmbedPrelim::Shared(self)
+impl<P> From<WeakPrelim<P>> for EmbedPrelim<WeakPrelim<P>> {
+    fn from(val: WeakPrelim<P>) -> Self {
+        EmbedPrelim::Shared(val)
     }
 }
 
@@ -466,7 +466,7 @@ pub struct WeakEvent {
 
 impl WeakEvent {
     pub(crate) fn new(branch_ref: BranchPtr) -> Self {
-        let current_target = branch_ref.clone();
+        let current_target = branch_ref;
         WeakEvent {
             target: branch_ref,
             current_target,
@@ -477,7 +477,7 @@ impl WeakEvent {
         WeakRef(T::from(self.target))
     }
 
-    /// Returns a path from root type down to [Text] instance which emitted this event.
+    /// Returns a path from root type down to [crate::Text] instance which emitted this event.
     pub fn path(&self) -> Path {
         Branch::path(self.current_target, self.target)
     }
@@ -552,7 +552,7 @@ impl LinkSource {
     fn try_right_most(item: &mut ItemPtr) -> bool {
         if item.parent_sub.is_some() {
             // for map types go to the most recent one
-            if let Some(curr_block) = item.right.to_iter().last() {
+            if let Some(curr_block) = item.right.to_iter().last_right() {
                 *item = curr_block;
                 return true;
             }
@@ -569,7 +569,7 @@ impl LinkSource {
         };
         if curr.parent_sub.is_some() {
             // for maps, advance to most recent item
-            if let Some(mut last) = Some(curr).to_iter().last() {
+            if let Some(mut last) = Some(curr).to_iter().last_right() {
                 last.info.set_linked();
                 let linked_by = txn.store.linked_by.entry(last).or_default();
                 linked_by.insert(inner_ref);
@@ -578,8 +578,8 @@ impl LinkSource {
             let mut first = true;
             let from = self.quote_start.clone();
             let to = self.quote_end.clone();
-            let mut i = Some(curr).to_iter().within_range(from, to);
-            while let Some(slice) = i.next() {
+            let i = Some(curr).to_iter().within_range(from, to);
+            for slice in i {
                 let mut item = if !slice.adjacent() {
                     txn.store.materialize(slice)
                 } else {
@@ -682,7 +682,7 @@ pub trait Quotable: AsRef<Branch> + Sized {
     /// itself is not included in range it still has to exists as a point of reference.
     ///
     /// Currently this method doesn't support unbounded ranges (ie. `..n`, `n..`). Passing such
-    /// range will cause [QuoteError::UnboundedRange] error.
+    /// range will cause [QuoteError] error.
     ///
     /// # Example
     /// ```
@@ -716,7 +716,7 @@ pub trait Quotable: AsRef<Branch> + Sized {
         let encoding = txn.store().offset_kind;
         let mut start_index = 0;
         let mut remaining = start_index;
-        let mut curr = None;
+        let mut curr;
         let mut i = this.start.to_iter();
 
         let start = if let Some((start_i, assoc_start)) = start {
@@ -738,7 +738,7 @@ pub trait Quotable: AsRef<Branch> + Sized {
                 curr = i.next();
             }
             let start_id = if let Some(item) = curr.as_deref() {
-                let mut id = item.id.clone();
+                let mut id = item.id;
                 id.clock += if let ItemContent::String(s) = &item.content {
                     s.block_offset(remaining, encoding)
                 } else {
@@ -773,7 +773,7 @@ pub trait Quotable: AsRef<Branch> + Sized {
                 curr = i.next();
             }
             let end_id = if let Some(item) = curr.as_deref() {
-                let mut id = item.id.clone();
+                let mut id = item.id;
                 id.clock += if let ItemContent::String(s) = &item.content {
                     s.block_offset(remaining, encoding)
                 } else {
@@ -807,7 +807,7 @@ pub enum QuoteError {
 }
 
 pub(crate) fn join_linked_range(mut block: ItemPtr, txn: &mut TransactionMut) {
-    let block_copy = block.clone();
+    let _block_copy = block;
     let item = block.deref_mut();
     // this item may exists within a quoted range
     item.info.set_linked();
@@ -887,7 +887,7 @@ mod test {
     use crate::types::text::YChange;
     use crate::types::weak::{WeakPrelim, WeakRef};
     use crate::types::{Attrs, EntryChange, Event, Out, ToJson};
-    use crate::Assoc::{After, Before};
+    
     use crate::{
         Array, ArrayRef, DeepObservable, Doc, GetString, Map, MapPrelim, MapRef, Observable,
         Quotable, Text, TextRef, Transact, WriteTxn, XmlTextRef,
@@ -1218,7 +1218,7 @@ mod test {
         {
             let target = target1.clone();
             link1.observe("sub", move |_, e| {
-                target.store(Some(Arc::new(e.target.clone())))
+                target.store(Some(Arc::new(e.target)))
             })
         };
 
@@ -1235,7 +1235,7 @@ mod test {
         {
             let target = target2.clone();
             link2.observe("sub", move |_, e| {
-                target.store(Some(Arc::new(e.target.clone())))
+                target.store(Some(Arc::new(e.target)))
             })
         };
 
@@ -1569,7 +1569,7 @@ mod test {
                 for e in e.iter() {
                     match e {
                         Event::Map(e) => {
-                            events.push((Out::YMap(e.target().clone()), Some(e.keys(&txn).clone())))
+                            events.push((Out::YMap(e.target().clone()), Some(e.keys(txn).clone())))
                         }
                         Event::Weak(e) => events.push((Out::YWeakLink(e.as_target()), None)),
                         _ => {}
@@ -1880,7 +1880,7 @@ mod test {
         txt1.insert(&mut d1.transact_mut(), 0, "abcd"); // 'abcd'
         let l1 = {
             let mut txn = d1.transact_mut();
-            let q = txt1.quote(&mut txn, 1..=2); // quote: [bc]
+            let q = txt1.quote(&txn, 1..=2); // quote: [bc]
             a1.insert(&mut txn, 0, q.unwrap())
         };
         assert_eq!(l1.get_string(&d1.transact()), "bc".to_string());
@@ -1913,7 +1913,7 @@ mod test {
         txt1.insert(&mut d1.transact_mut(), 0, "abcd"); // 'abcd'
         let l1 = {
             let mut txn = d1.transact_mut();
-            let q = txt1.quote(&mut txn, 1..=2); // quote: [bc]
+            let q = txt1.quote(&txn, 1..=2); // quote: [bc]
             a1.insert(&mut txn, 0, q.unwrap())
         };
         assert_eq!(l1.get_string(&d1.transact()), "bc".to_string());
@@ -1948,17 +1948,17 @@ mod test {
         txt1.format(&mut doc.transact_mut(), 1, 3, i.clone()); // '<b>a</b><i>bcd</i>e'
         let l1 = {
             let mut txn = doc.transact_mut();
-            let l = txt1.quote(&mut txn, 0..=1).unwrap();
+            let l = txt1.quote(&txn, 0..=1).unwrap();
             array.insert(&mut txn, 0, l) // <b>a</b><i>b</i>
         };
         let l2 = {
             let mut txn = doc.transact_mut();
-            let l = txt1.quote(&mut txn, 2..=2).unwrap();
+            let l = txt1.quote(&txn, 2..=2).unwrap();
             array.insert(&mut txn, 0, l) // <i>c</i>
         };
         let l3 = {
             let mut txn = doc.transact_mut();
-            let l = txt1.quote(&mut txn, 3..=4).unwrap();
+            let l = txt1.quote(&txn, 3..=4).unwrap();
             array.insert(&mut txn, 0, l) // <i>d</i>e
         };
         assert_eq!(l1.get_string(&doc.transact()), "<b>a</b><i>b</i>");
@@ -2138,7 +2138,7 @@ mod test {
         exchange_updates(&[&d1, &d2]);
 
         let mut txn = d2.transact_mut();
-        let txt2 = txn.get_or_insert_text("text");
+        let _txt2 = txn.get_or_insert_text("text");
         let arr2 = txn.get_or_insert_array("array");
 
         let link2 = arr2
@@ -2207,7 +2207,7 @@ mod test {
         exchange_updates(&[&d1, &d2]);
 
         let mut txn = d2.transact_mut();
-        let txt2 = txn.get_or_insert_text("text");
+        let _txt2 = txn.get_or_insert_text("text");
         let arr2 = txn.get_or_insert_array("array");
 
         let link2 = arr2

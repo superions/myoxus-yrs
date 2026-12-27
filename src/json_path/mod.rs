@@ -60,7 +60,7 @@ impl<'a> Display for JsonPathToken<'a> {
                 if let Some(m) = i.next() {
                     write!(f, "{}", m)?;
                 }
-                while let Some(m) = i.next() {
+                for m in i {
                     write!(f, ", {}", m)?;
                 }
                 write!(f, "]")
@@ -71,7 +71,7 @@ impl<'a> Display for JsonPathToken<'a> {
                 if let Some(m) = i.next() {
                     write!(f, "{}", m)?;
                 }
-                while let Some(m) = i.next() {
+                for m in i {
                     write!(f, ", {}", m)?;
                 }
                 write!(f, "]")

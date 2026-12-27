@@ -26,7 +26,7 @@ use std::panic;
 use std::ptr::NonNull;
 use std::sync::Arc;
 
-/// Bit flag used to identify [Item::GC].
+/// Bit flag used to identify `Block::GC`.
 pub const BLOCK_GC_REF_NUMBER: u8 = 0;
 
 /// Bit flag used to identify items with content of type [ItemContent::Deleted].
@@ -47,7 +47,7 @@ pub const BLOCK_ITEM_EMBED_REF_NUMBER: u8 = 5;
 /// Bit flag used to identify items with content of type [ItemContent::Format].
 pub const BLOCK_ITEM_FORMAT_REF_NUMBER: u8 = 6;
 
-/// Bit flag used to identify items with content of type [ItemContent::Number].
+/// Bit flag used to identify items with content of type `ItemContent::Any`.
 pub const BLOCK_ITEM_TYPE_REF_NUMBER: u8 = 7;
 
 /// Bit flag used to identify items with content of type [ItemContent::Any].
@@ -56,7 +56,7 @@ pub const BLOCK_ITEM_ANY_REF_NUMBER: u8 = 8;
 /// Bit flag used to identify items with content of type [ItemContent::Doc].
 pub const BLOCK_ITEM_DOC_REF_NUMBER: u8 = 9;
 
-/// Bit flag used to identify [Item::Skip].
+/// Bit flag used to identify `Block::Skip`.
 pub const BLOCK_SKIP_REF_NUMBER: u8 = 10;
 
 /// Bit flag used to tell if encoded item has right origin defined.
@@ -70,16 +70,16 @@ pub const HAS_ORIGIN: u8 = 0b10000000;
 pub const HAS_PARENT_SUB: u8 = 0b00100000;
 
 #[cfg(not(feature = "small-client"))]
-type CID = std::num::NonZeroU64;
+type ClientIdRepr = std::num::NonZeroU64;
 
 #[cfg(feature = "small-client")]
-type CID = u32;
+type ClientIdRepr = u32;
 
 /// Globally unique 53-bit client identifier. No two active peers are allowed to share the same [ClientID].
 /// If that happens, following updates may cause document store to be corrupted and desync in a result.
 #[repr(transparent)]
 #[derive(Copy, Clone, PartialOrd, Ord, PartialEq, Eq, Hash)]
-pub struct ClientID(CID);
+pub struct ClientID(ClientIdRepr);
 
 impl ClientID {
     /// Maximum valid client identifier value (`2^53 - 1`, matching JavaScript `Number.MAX_SAFE_INTEGER`).
@@ -119,12 +119,12 @@ impl ClientID {
             // client ID should be 53bit: assert that we don't run over it
             debug_assert!(value & Self::MASK == 0);
             // SAFETY: `value | Self::MASK` sets the top 11 bits, so it is always non-zero.
-            return ClientID(unsafe { std::num::NonZeroU64::new_unchecked(value | Self::MASK) });
+            ClientID(unsafe { std::num::NonZeroU64::new_unchecked(value | Self::MASK) })
         }
 
         #[cfg(feature = "small-client")]
         {
-            return ClientID(value as u32);
+            ClientID(value as u32)
         }
     }
 
@@ -133,12 +133,12 @@ impl ClientID {
     pub const fn get(&self) -> u64 {
         #[cfg(not(feature = "small-client"))]
         {
-            return self.0.get() & !Self::MASK;
+            self.0.get() & !Self::MASK
         }
 
         #[cfg(feature = "small-client")]
         {
-            return self.0 as u64;
+            self.0 as u64
         }
     }
 
@@ -218,11 +218,15 @@ impl<'a> BlockRef<'a> {
 
     #[inline]
     pub fn as_ref(&self) -> &'a Block {
+        // SAFETY: `BlockRef` is only created under an active transaction lock on `Store`
+        // and no mutable alias to this cell exists for the returned shared borrow.
         unsafe { &*self.cell.get() }
     }
 
     #[inline]
     pub fn as_mut(&mut self) -> &'a mut Block {
+        // SAFETY: `BlockRef` holds exclusive access via `&mut self` under a write transaction
+        // lock on `Store`, so no other reference to the inner `Block` exists concurrently.
         unsafe { &mut *self.cell.get() }
     }
 
@@ -234,6 +238,7 @@ impl<'a> BlockRef<'a> {
         }
     }
 
+    #[allow(dead_code)]
     pub fn as_item_mut(&mut self) -> Option<&'a mut Item> {
         if let Block::Item(item) = self.as_mut() {
             Some(item)
@@ -249,6 +254,7 @@ pub(crate) enum Block {
     Skip(BlockRange),
 }
 
+#[allow(dead_code)]
 impl Block {
     /// Returns the first clock sequence number of a current block.
     pub fn clock_start(&self) -> u32 {
@@ -303,8 +309,8 @@ impl Block {
     pub fn range(&self) -> BlockRange {
         match self {
             Block::Item(item) => BlockRange::new(item.id, item.len),
-            Block::GC(gc) => gc.clone(),
-            Block::Skip(skip) => skip.clone(),
+            Block::GC(gc) => *gc,
+            Block::Skip(skip) => *skip,
         }
     }
 
@@ -459,10 +465,14 @@ impl From<Box<Item>> for Block {
 /// A raw [Item] pointer. As the underlying block doesn't move it's in-memory location, [ItemPtr]
 /// can be considered a pinned object.
 #[repr(transparent)]
-#[derive(Clone, Copy, Hash)]
+#[derive(Clone, Copy)]
 pub struct ItemPtr(NonNull<Item>);
 
+// SAFETY: `ItemPtr` is an internal handle into a heap-allocated `Box<Item>` owned by `Store`.
+// All reads and writes through `ItemPtr` are synchronized by `Store`'s `RwLock` (Transactions),
+// and when the `sync` feature is enabled `Store` itself is `Send + Sync`.
 unsafe impl Send for ItemPtr {}
+// SAFETY: See `Send` invariant above; concurrent access is synchronized by `Store`'s lock.
 unsafe impl Sync for ItemPtr {}
 
 impl ItemPtr {
@@ -474,7 +484,7 @@ impl ItemPtr {
         s1: &UndoStack<M>,
         s2: &UndoStack<M>,
     ) -> Option<ItemPtr> {
-        let self_ptr = self.clone();
+        let self_ptr = *self;
         let item = self.deref_mut();
         if let Some(redone) = item.redone.as_ref() {
             let slice = txn.store.blocks.get_item_clean_start(redone)?;
@@ -483,7 +493,7 @@ impl ItemPtr {
 
         let mut parent_block = item.parent.as_branch().and_then(|b| b.item);
         // make sure that parent is redone
-        if let Some(mut parent) = parent_block.clone() {
+        if let Some(mut parent) = parent_block {
             if parent.is_deleted() {
                 // try to undo parent if it will be undone anyway
                 if parent.redone.is_none()
@@ -515,7 +525,7 @@ impl ItemPtr {
             item.parent.as_branch().unwrap()
         });
 
-        let mut left = None;
+        let mut left;
         let mut right = None;
         if let Some(sub) = item.parent_sub.as_ref() {
             if item.right.is_some() {
@@ -539,7 +549,7 @@ impl ItemPtr {
                                         None => break,
                                         Some(slice) => {
                                             let ptr = txn.store.materialize(slice);
-                                            txn.merge_blocks.push(ptr.id().clone());
+                                            txn.merge_blocks.push(*ptr.id());
                                             Some(ptr)
                                         }
                                     };
@@ -596,7 +606,7 @@ impl ItemPtr {
                         break;
                     }
                 }
-                left = left_item.left.clone();
+                left = left_item.left;
             }
 
             while let Some(right_item) = right.clone().as_deref() {
@@ -622,7 +632,7 @@ impl ItemPtr {
                         break;
                     }
                 }
-                right = right_item.right.clone();
+                right = right_item.right;
             }
         }
 
@@ -659,6 +669,7 @@ impl ItemPtr {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn delete_as_cleanup(&self, txn: &mut TransactionMut, is_local: bool) {
         txn.delete(*self);
         if is_local {
@@ -672,7 +683,7 @@ impl ItemPtr {
         encoding: OffsetKind,
         store_offset_kind: OffsetKind,
     ) -> Option<Box<Item>> {
-        let self_ptr = self.clone();
+        let self_ptr = *self;
         let item = self.deref_mut();
         let track_utf8_delta = store_offset_kind == OffsetKind::Bytes
             && !item.is_deleted()
@@ -697,7 +708,7 @@ impl ItemPtr {
             }
         }
         new.left = Some(self_ptr);
-        new.right = item.right.clone();
+        new.right = item.right;
         let new_ptr = ItemPtr::from(&mut new);
 
         if let Some(right) = item.right.as_deref_mut() {
@@ -764,12 +775,16 @@ impl Deref for ItemPtr {
     type Target = Item;
 
     fn deref(&self) -> &Self::Target {
+        // SAFETY: `ItemPtr` points to a heap-allocated `Box<Item>` owned by `BlockStore`
+        // that remains pinned at its heap address for the lifetime of the transaction borrow.
         unsafe { self.0.as_ref() }
     }
 }
 
 impl DerefMut for ItemPtr {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: Mutable dereference is only performed under a `TransactionMut` write lock
+        // on `Store`, guaranteeing exclusive thread access to the owning `BlockStore`.
         unsafe { self.0.as_mut() }
     }
 }
@@ -782,6 +797,7 @@ impl<'a> From<&'a mut Box<Item>> for ItemPtr {
 
 impl<'a> From<&'a Item> for ItemPtr {
     fn from(block: &'a Item) -> Self {
+        // SAFETY: A shared reference `&Item` is always non-null and properly aligned.
         ItemPtr(unsafe { NonNull::new_unchecked(block as *const Item as *mut Item) })
     }
 }
@@ -792,6 +808,12 @@ impl PartialEq for ItemPtr {
     fn eq(&self, other: &Self) -> bool {
         // BlockPtr.pivot may differ, but logically it doesn't affect block equality
         self.id() == other.id()
+    }
+}
+
+impl std::hash::Hash for ItemPtr {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id().hash(state);
     }
 }
 
@@ -965,11 +987,11 @@ impl Item {
             left: None,
             right: None,
             origin: Some(ID::new(client, clock + offset - 1)),
-            right_origin: self.right_origin.clone(),
+            right_origin: self.right_origin,
             content,
             parent: self.parent.clone(),
             parent_sub: self.parent_sub.clone(),
-            info: self.info.clone(),
+            info: self.info,
             redone: self.redone.map(|id| ID::new(id.client, id.clock + offset)),
         }))
     }
@@ -1103,13 +1125,16 @@ impl<'doc> TransactionMut<'doc> {
                 item.parent = TypePtr::Branch(branch);
                 branch
             }
-            TypePtr::ID(id)
-                if let Some(branch) = store.blocks.get_item(id).and_then(|i| i.as_branch()) =>
-            {
-                item.parent = TypePtr::Branch(branch);
-                branch
+            TypePtr::ID(id) => {
+                if let Some(branch) = store.blocks.get_item(id).and_then(|i| i.as_branch()) {
+                    item.parent = TypePtr::Branch(branch);
+                    branch
+                } else {
+                    self.integrate_gc(item.range(), offset);
+                    return None;
+                }
             }
-            _ => {
+            TypePtr::Unknown => {
                 self.integrate_gc(item.range(), offset);
                 return None;
             }
@@ -1173,6 +1198,7 @@ impl<'doc> TransactionMut<'doc> {
             }
         }
 
+        #[cfg_attr(not(feature = "weak"), allow(clippy::collapsible_if))]
         if item.parent_sub.is_none() && !item.is_deleted() {
             if item.is_countable() {
                 // adjust length of parent
@@ -1258,7 +1284,7 @@ impl ItemPosition {
                 }
             }
 
-            let new = right.right.clone();
+            let new = right.right;
             self.left = self.right.take();
             self.right = new;
 
@@ -1302,7 +1328,7 @@ const ITEM_FLAG_KEEP: u16 = 0b0000_0001;
 ///
 /// - Has item been deleted?
 /// - Is item countable (should its content add to the length/offset calculation of containing collection)?
-/// - Should item be kept untouched eg. because it's being tracked by [UndoManager].
+/// - Should item be kept untouched eg. because it's being tracked by [crate::UndoManager].
 #[repr(transparent)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
 pub struct ItemFlags(u16);
@@ -1388,10 +1414,10 @@ impl ItemFlags {
     }
 }
 
-impl Into<u16> for ItemFlags {
+impl From<ItemFlags> for u16 {
     #[inline]
-    fn into(self) -> u16 {
-        self.0
+    fn from(val: ItemFlags) -> Self {
+        val.0
     }
 }
 
@@ -1435,7 +1461,7 @@ pub struct Item {
     /// Pointer to a parent collection containing current item.
     pub(crate) parent: TypePtr,
 
-    /// Used by [UndoManager] to track another block that reverts the effects of deletion of current
+    /// Used by [crate::UndoManager] to track another block that reverts the effects of deletion of current
     /// item.
     pub(crate) redone: Option<ID>,
 
@@ -1515,6 +1541,7 @@ impl BlockRange {
         next
     }
 
+    #[allow(dead_code)]
     pub(crate) fn integrate(&mut self, pivot: u32) -> bool {
         if pivot > 0 {
             self.clock += pivot;
@@ -1525,6 +1552,7 @@ impl BlockRange {
     }
 
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn merge(&mut self, other: &Self) {
         self.len += other.len;
     }
@@ -1554,6 +1582,7 @@ impl std::fmt::Display for BlockRange {
 }
 
 impl Item {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         id: ID,
         left: Option<ItemPtr>,
@@ -1631,12 +1660,16 @@ impl Item {
     }
 
     /// Returns a length of a block. For most situation it works like [Item::content_len] with a
-    /// difference to a [Text]/[XmlText] contents - in order to achieve compatibility with
+    /// difference to a [crate::Text]/[crate::XmlTextRef] contents - in order to achieve compatibility with
     /// Yjs we need to calculate string length in terms of UTF-16 character encoding.
-    /// However depending on used [Encoding] scheme we may calculate string length/offsets
+    /// However depending on used [OffsetKind] scheme we may calculate string length/offsets
     /// differently.
     pub fn len(&self) -> u32 {
         self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
     }
 
     pub fn content_len(&self, kind: OffsetKind) -> u32 {
@@ -1655,11 +1688,11 @@ impl Item {
     }
 
     pub fn info(&self) -> u8 {
-        let info = if self.origin.is_some() { HAS_ORIGIN } else { 0 } // is left null
+        
+        (if self.origin.is_some() { HAS_ORIGIN } else { 0 } // is left null
             | if self.right_origin.is_some() { HAS_RIGHT_ORIGIN } else { 0 } // is right null
             | if self.parent_sub.is_some() { HAS_PARENT_SUB } else { 0 }
-            | (self.content.get_ref_number() & 0b1111);
-        info
+            | (self.content.get_ref_number() & 0b1111))
     }
 
     pub(crate) fn gc(&mut self, collector: &mut GCCollector, parent_gc: bool) {
@@ -1728,6 +1761,7 @@ impl SplittableString {
 
     /// Inverse of [SplittableString::block_offset]: maps a UTF-16 `block_offset` (the unit
     /// used by [ID::clock]) onto an offset expressed in the given `kind`.
+    #[allow(clippy::wrong_self_convention)]
     pub(crate) fn from_block_offset(&self, block_offset: u32, kind: OffsetKind) -> u32 {
         match kind {
             OffsetKind::Utf16 => block_offset,
@@ -1758,17 +1792,17 @@ impl std::fmt::Display for SplittableString {
     }
 }
 
-impl Into<CompactString> for SplittableString {
+impl From<SplittableString> for CompactString {
     #[inline(always)]
-    fn into(self) -> CompactString {
-        self.content
+    fn from(val: SplittableString) -> Self {
+        val.content
     }
 }
 
-impl Into<Box<str>> for SplittableString {
+impl From<SplittableString> for Box<str> {
     #[inline(always)]
-    fn into(self) -> Box<str> {
-        self.content.into_string().into_boxed_str()
+    fn from(val: SplittableString) -> Self {
+        val.content.into_string().into_boxed_str()
     }
 }
 
@@ -2072,7 +2106,7 @@ impl ItemContent {
             ItemContent::Binary(buf) => encoder.write_buf(buf),
             ItemContent::String(s) => {
                 let slice = if start != 0 {
-                    let (_, right) = split_str(&s, start as usize, OffsetKind::Utf16);
+                    let (_, right) = split_str(s, start as usize, OffsetKind::Utf16);
                     right
                 } else {
                     Cow::Borrowed(s.as_str())
@@ -2154,7 +2188,7 @@ impl ItemContent {
             }
             BLOCK_ITEM_BINARY_REF_NUMBER => Ok(ItemContent::Binary(decoder.read_buf()?.to_owned())),
             BLOCK_ITEM_STRING_REF_NUMBER => Ok(ItemContent::String(decoder.read_string()?.into())),
-            BLOCK_ITEM_EMBED_REF_NUMBER => Ok(ItemContent::Embed(decoder.read_json()?.into())),
+            BLOCK_ITEM_EMBED_REF_NUMBER => Ok(ItemContent::Embed(decoder.read_json()?)),
             BLOCK_ITEM_FORMAT_REF_NUMBER => Ok(ItemContent::Format(
                 decoder.read_key()?,
                 decoder.read_json()?.into(),
@@ -2196,7 +2230,7 @@ impl ItemContent {
             }
             ItemContent::String(string) => {
                 // compute offset given in unicode code points into byte position
-                let (left, right) = split_str(&string, offset, encoding);
+                let (left, right) = split_str(string, offset, encoding);
                 let left: SplittableString = left.as_ref().into();
                 let right: SplittableString = right.as_ref().into();
                 *self = ItemContent::String(left);
@@ -2230,7 +2264,7 @@ impl ItemContent {
                 true
             }
             (ItemContent::Deleted(v1), ItemContent::Deleted(v2)) => {
-                *v1 = *v1 + *v2;
+                *v1 += *v2;
                 true
             }
             (ItemContent::JSON(v1), ItemContent::JSON(v2)) => {
@@ -2389,10 +2423,10 @@ impl std::fmt::Display for ItemContent {
                 write!(f, "[")?;
                 let mut iter = s.iter();
                 if let Some(a) = iter.next() {
-                    write!(f, "{}", a.to_string())?;
+                    write!(f, "{}", a)?;
                 }
-                while let Some(a) = iter.next() {
-                    write!(f, ", {}", a.to_string())?;
+                for a in iter {
+                    write!(f, ", {}", a)?;
                 }
                 write!(f, "]")
             }
@@ -2402,7 +2436,7 @@ impl std::fmt::Display for ItemContent {
                 if let Some(a) = iter.next() {
                     write!(f, "{}", a)?;
                 }
-                while let Some(a) = iter.next() {
+                for a in iter {
                     write!(f, ", {}", a)?;
                 }
                 write!(f, "}}")
@@ -2424,7 +2458,7 @@ impl std::fmt::Display for ItemContent {
                     if let Some((k, ptr)) = iter.next() {
                         write!(f, "'{}': {}", k, ptr)?;
                     }
-                    while let Some((k, ptr)) = iter.next() {
+                    for (k, ptr) in iter {
                         write!(f, ", '{}': {}", k, ptr)?;
                     }
                     write!(f, "}})>")
@@ -2527,7 +2561,7 @@ impl TryFrom<ItemPtr> for Unused {
     }
 }
 
-/// Prelim container for types passed over to [Text::insert_embed] and [Text::insert_embed_with_attributes] methods.
+/// Prelim container for types passed over to [crate::Text::insert_embed] and [crate::Text::insert_embed_with_attributes] methods.
 #[derive(Debug)]
 pub enum EmbedPrelim<T> {
     Primitive(Any),
@@ -2545,11 +2579,7 @@ where
             EmbedPrelim::Primitive(any) => (ItemContent::Embed(any), None),
             EmbedPrelim::Shared(prelim) => {
                 let (branch, content) = prelim.into_content(txn);
-                let carrier = if let Some(carrier) = content {
-                    Some(EmbedPrelim::Shared(carrier))
-                } else {
-                    None
-                };
+                let carrier = content.map(EmbedPrelim::Shared);
                 (branch, carrier)
             }
         }

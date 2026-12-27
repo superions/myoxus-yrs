@@ -1,8 +1,10 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
+#[cfg(feature = "sync")]
+use yrs::DeepObservable;
 use yrs::types::xml::{XmlElementPrelim, XmlFragment, XmlTextPrelim};
 use yrs::{
-    Any, Array, DeepObservable, Doc, GetString, Map, MapPrelim, Observable, Text, Transact,
+    Any, Array, Doc, GetString, Map, MapPrelim, Observable, Text, Transact,
     UndoManager, Xml, XmlOut,
 };
 

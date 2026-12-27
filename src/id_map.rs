@@ -19,7 +19,7 @@ pub trait Diff<D> {
 }
 
 /// A set of [`ContentAttribute<A>`] values attached to a range.
-/// Implements [`Merge`] by unioning attributes.
+/// Implements `Merge` by unioning attributes.
 #[derive(Eq, Default, Debug)]
 pub struct ContentAttributes<A>(pub SmallVec<[ContentAttribute<A>; 2]>);
 
@@ -634,7 +634,7 @@ mod test {
         let mut composed = IdMap::new();
         for i_client in 0..CLIENTS {
             for i_clock in 0..(CLOCK_RANGE + 42) {
-                let client_id = ClientID::new(i_client as u64);
+                let client_id = ClientID::new(i_client);
                 let id = ID::new(client_id, i_clock);
                 let merged_contains = merged.contains(&id);
                 let exists = sets.iter().any(|set| set.contains(&id));
@@ -680,7 +680,7 @@ mod test {
         let mut id_map_1 = random_id_map(CLIENTS, CLOCK_RANGE, attrs.clone());
         let mut id_map_2 = random_id_map(CLIENTS, CLOCK_RANGE, attrs.clone());
         let id_exclude = random_id_set(CLIENTS, CLOCK_RANGE);
-        let mut merged = IdMap::merge_many(&[id_map_1.clone(), id_map_2.clone()]);
+        let merged = IdMap::merge_many(&[id_map_1.clone(), id_map_2.clone()]);
         let mut merge_excluded = merged.clone();
         merge_excluded.diff_with(&id_exclude);
 
@@ -731,7 +731,7 @@ mod test {
         intersected.intersect_with(&ids2);
 
         for client in 0..CLIENTS {
-            let client = ClientID::new(client as u64);
+            let client = ClientID::new(client);
             for clock in 0..CLOCK_RANGE {
                 let id = ID::new(client, clock);
                 assert_eq!(

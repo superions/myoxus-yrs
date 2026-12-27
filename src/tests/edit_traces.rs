@@ -9,8 +9,8 @@ use serde::Deserialize;
 use std::fs::File;
 use std::io::{BufReader, Read};
 
-/// This file contains some simple helpers for loading test data. Its used by benchmarking and
-/// testing code.
+// This file contains some simple helpers for loading test data. Its used by benchmarking and
+// testing code.
 
 /// (position, delete length, insert content).
 #[derive(Debug, Clone, Deserialize, Eq, PartialEq)]
@@ -47,7 +47,7 @@ impl TestData {
     /// This method returns a clone of the testing data using byte offsets instead of codepoint
     /// indexes.
     pub fn chars_to_bytes(&self) -> Self {
-        assert_eq!(false, self.using_byte_positions);
+        assert!(!self.using_byte_positions);
 
         let mut r = ropey::Rope::new();
 

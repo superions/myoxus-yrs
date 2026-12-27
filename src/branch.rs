@@ -27,7 +27,11 @@ use std::sync::Arc;
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 pub struct BranchPtr(NonNull<Branch>);
 
+// SAFETY: `BranchPtr` is a non-null handle to a heap-allocated `Box<Branch>` owned by `Store`.
+// Access is synchronized by `Store`'s `RwLock` transactions (and `Doc` is only `Send + Sync`
+// when `feature = "sync"` enforces `Send + Sync` observers).
 unsafe impl Send for BranchPtr {}
+// SAFETY: See `Send` invariant above; concurrent access is serialized by `Store`'s transaction lock.
 unsafe impl Sync for BranchPtr {}
 
 impl BranchPtr {
@@ -58,15 +62,15 @@ impl TryFrom<ItemPtr> for BranchPtr {
     }
 }
 
-impl Into<TypePtr> for BranchPtr {
-    fn into(self) -> TypePtr {
-        TypePtr::Branch(self)
+impl From<BranchPtr> for TypePtr {
+    fn from(val: BranchPtr) -> Self {
+        TypePtr::Branch(val)
     }
 }
 
-impl Into<Origin> for BranchPtr {
-    fn into(self) -> Origin {
-        let addr = self.0.as_ptr() as usize;
+impl From<BranchPtr> for Origin {
+    fn from(val: BranchPtr) -> Self {
+        let addr = val.0.as_ptr() as usize;
         let bytes = addr.to_be_bytes();
         Origin::from(bytes.as_ref())
     }
@@ -88,12 +92,16 @@ impl Deref for BranchPtr {
     type Target = Branch;
 
     fn deref(&self) -> &Self::Target {
+        // SAFETY: `BranchPtr` points to a heap-allocated `Box<Branch>` owned by `Store`
+        // that lives for the duration of the active transaction borrow.
         unsafe { self.0.as_ref() }
     }
 }
 
 impl DerefMut for BranchPtr {
     fn deref_mut(&mut self) -> &mut Self::Target {
+        // SAFETY: Mutable dereference occurs only while holding a `TransactionMut` write lock
+        // on the owning `Store`.
         unsafe { self.0.as_mut() }
     }
 }
@@ -107,8 +115,8 @@ impl<'a> From<&'a mut Box<Branch>> for BranchPtr {
 
 impl<'a> From<&'a Box<Branch>> for BranchPtr {
     fn from(branch: &'a Box<Branch>) -> Self {
-        let b: &Branch = &*branch;
-
+        let b: &Branch = branch;
+        // SAFETY: A shared reference `&Branch` is always non-null and properly aligned.
         let ptr = unsafe { NonNull::new_unchecked(b as *const Branch as *mut Branch) };
         BranchPtr(ptr)
     }
@@ -116,27 +124,28 @@ impl<'a> From<&'a Box<Branch>> for BranchPtr {
 
 impl<'a> From<&'a Branch> for BranchPtr {
     fn from(branch: &'a Branch) -> Self {
+        // SAFETY: A shared reference `&Branch` is always non-null and properly aligned.
         let ptr = unsafe { NonNull::new_unchecked(branch as *const Branch as *mut Branch) };
         BranchPtr(ptr)
     }
 }
 
-impl Into<Out> for BranchPtr {
+impl From<BranchPtr> for Out {
     /// Converts current branch data into a [Out]. It uses a type ref information to resolve,
     /// which value variant is a correct one for this branch. Since branch represent only complex
     /// types [Out::Any] will never be returned from this method.
-    fn into(self) -> Out {
-        match self.type_ref() {
-            TypeRef::Array => Out::YArray(ArrayRef::from(self)),
-            TypeRef::Map => Out::YMap(MapRef::from(self)),
-            TypeRef::Text => Out::YText(TextRef::from(self)),
-            TypeRef::XmlElement(_) => Out::YXmlElement(XmlElementRef::from(self)),
-            TypeRef::XmlFragment => Out::YXmlFragment(XmlFragmentRef::from(self)),
-            TypeRef::XmlText => Out::YXmlText(XmlTextRef::from(self)),
+    fn from(val: BranchPtr) -> Self {
+        match val.type_ref() {
+            TypeRef::Array => Out::YArray(ArrayRef::from(val)),
+            TypeRef::Map => Out::YMap(MapRef::from(val)),
+            TypeRef::Text => Out::YText(TextRef::from(val)),
+            TypeRef::XmlElement(_) => Out::YXmlElement(XmlElementRef::from(val)),
+            TypeRef::XmlFragment => Out::YXmlFragment(XmlFragmentRef::from(val)),
+            TypeRef::XmlText => Out::YXmlText(XmlTextRef::from(val)),
             //TYPE_REFS_XML_HOOK => Value::YXmlHook(XmlHookRef::from(self)),
             #[cfg(feature = "weak")]
-            TypeRef::WeakLink(_) => Out::YWeakLink(crate::WeakRef::from(self)),
-            _ => Out::UndefinedRef(self),
+            TypeRef::WeakLink(_) => Out::YWeakLink(crate::WeakRef::from(val)),
+            _ => Out::UndefinedRef(val),
         }
     }
 }
@@ -278,6 +287,10 @@ impl Branch {
         self.block_len
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.block_len == 0
+    }
+
     pub fn content_len(&self) -> u32 {
         self.content_len
     }
@@ -376,7 +389,7 @@ impl Branch {
             if !item.is_deleted() && item.is_countable() {
                 if index == content_len {
                     let left = ptr;
-                    let right = item.right.clone();
+                    let right = item.right;
                     return (left, right);
                 } else if index < content_len {
                     let index = if let ItemContent::String(s) = &item.content {
@@ -389,12 +402,13 @@ impl Branch {
                 }
                 index -= content_len;
             }
-            ptr = item.right.clone();
+            ptr = item.right;
         }
         (None, None)
     }
     /// Removes up to a `len` of countable elements from current branch sequence, starting at the
     /// given `index`. Returns number of removed elements.
+    #[allow(dead_code)]
     pub(crate) fn remove_at(&self, txn: &mut TransactionMut, index: u32, len: u32) -> u32 {
         let mut remaining = len;
         let start = { self.start };
@@ -420,12 +434,12 @@ impl Branch {
                         (item, new_right)
                     } else {
                         remaining -= content_len;
-                        (item, item.right.clone())
+                        (item, item.right)
                     };
                     txn.delete(l);
                     ptr = r;
                 } else {
-                    ptr = item.right.clone();
+                    ptr = item.right;
                 }
             } else {
                 break;
@@ -474,7 +488,7 @@ impl Branch {
             if parent.item == child.item {
                 break;
             }
-            let item_id = item.id.clone();
+            let item_id = item.id;
             let parent_sub = item.parent_sub.clone();
             child = *item.parent.as_branch().unwrap();
             if let Some(parent_sub) = parent_sub {
@@ -539,6 +553,7 @@ impl Branch {
         self.deep_observers.unsubscribe(key)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_parent_of(&self, mut ptr: Option<ItemPtr>) -> bool {
         while let Some(i) = ptr.as_deref() {
             if let Some(parent) = i.parent.as_branch() {
@@ -631,7 +646,7 @@ impl<S: RootRef> Root<S> {
     pub fn new<N: Into<Arc<str>>>(name: N) -> Self {
         Root {
             name: name.into(),
-            _tag: PhantomData::default(),
+            _tag: PhantomData,
         }
     }
 
@@ -652,9 +667,9 @@ impl<S: SharedRef> Root<S> {
     }
 }
 
-impl<S> Into<BranchID> for Root<S> {
-    fn into(self) -> BranchID {
-        BranchID::Root(self.name)
+impl<S> From<Root<S>> for BranchID {
+    fn from(val: Root<S>) -> Self {
+        BranchID::Root(val.name)
     }
 }
 
@@ -698,7 +713,7 @@ impl<S> Nested<S> {
     pub fn new(id: ID) -> Self {
         Nested {
             id,
-            _tag: PhantomData::default(),
+            _tag: PhantomData,
         }
     }
 }
@@ -715,7 +730,7 @@ impl<S: SharedRef> Nested<S> {
             if let ItemContent::Type(branch) = &block.content {
                 if let Some(ptr) = branch.item {
                     if !ptr.is_deleted() {
-                        return Some(S::from(BranchPtr::from(&*branch)));
+                        return Some(S::from(BranchPtr::from(branch)));
                     }
                 }
             }
@@ -724,9 +739,9 @@ impl<S: SharedRef> Nested<S> {
     }
 }
 
-impl<S> Into<BranchID> for Nested<S> {
-    fn into(self) -> BranchID {
-        BranchID::Nested(self.id)
+impl<S> From<Nested<S>> for BranchID {
+    fn from(val: Nested<S>) -> Self {
+        BranchID::Nested(val.id)
     }
 }
 
@@ -827,7 +842,7 @@ impl<S> From<Root<S>> for Hook<S> {
     fn from(root: Root<S>) -> Self {
         Hook {
             id: root.into(),
-            _tag: PhantomData::default(),
+            _tag: PhantomData,
         }
     }
 }
@@ -836,7 +851,7 @@ impl<S> From<Nested<S>> for Hook<S> {
     fn from(nested: Nested<S>) -> Self {
         Hook {
             id: nested.into(),
-            _tag: PhantomData::default(),
+            _tag: PhantomData,
         }
     }
 }
@@ -845,14 +860,14 @@ impl<S> From<BranchID> for Hook<S> {
     fn from(id: BranchID) -> Self {
         Hook {
             id,
-            _tag: PhantomData::default(),
+            _tag: PhantomData,
         }
     }
 }
 
-impl<S> Into<BranchID> for Hook<S> {
-    fn into(self) -> BranchID {
-        self.id
+impl<S> From<Hook<S>> for BranchID {
+    fn from(val: Hook<S>) -> Self {
+        val.id
     }
 }
 
@@ -874,7 +889,7 @@ impl BranchID {
         let block = txn.store().blocks.get_block(id)?;
         if let Block::Item(block) = block.as_ref() {
             if let ItemContent::Type(branch) = &block.content {
-                return Some(BranchPtr::from(&*branch));
+                return Some(BranchPtr::from(branch));
             }
         }
         None

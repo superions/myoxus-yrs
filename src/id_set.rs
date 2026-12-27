@@ -5,7 +5,7 @@ use crate::ids::{BlockSliceIter, IdMapInner, IdRanges};
 use crate::iter::TxnIterator;
 use crate::slice::BlockSlice;
 use crate::store::Store;
-use crate::updates::decoder::{Decode, Decoder};
+use crate::updates::decoder::{Decode, DecodeLimits, Decoder};
 use crate::updates::encoder::{Encode, Encoder};
 use crate::ReadTxn;
 use serde::de::{SeqAccess, Visitor};
@@ -90,22 +90,33 @@ impl Encode for IdRanges<()> {
     }
 }
 
-impl Decode for IdRanges<()> {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
-        let len: u32 = decoder.read_var()?;
+impl IdRanges<()> {
+    pub(crate) fn decode_with_limits<D: Decoder>(
+        decoder: &mut D,
+        limits: &DecodeLimits,
+        total_ranges: &mut usize,
+    ) -> Result<Self, Error> {
+        let len = decoder.read_var::<u32>()? as usize;
+        *total_ranges = total_ranges
+            .checked_add(len)
+            .filter(|&n| n <= limits.max_delete_ranges && n <= limits.max_decoded_elements)
+            .ok_or(Error::Malformed(MalformedKind::LimitExceeded))?;
         // Do NOT pre-allocate `len` entries up front: `len` is attacker-controlled (a few bytes
         // can declare a huge count), so `SmallVec::with_capacity(len)` is an allocation bomb that
-        // aborts under a hard memory limit. `SmallVec::try_reserve` returns smallvec's own
-        // `CollectionAllocErr` (not `std::collections::TryReserveError`), so it can't feed the
-        // existing `Error::NotEnoughMemory` variant without widening the public error enum.
-        // Instead let the `SmallVec` grow on push — each range consumes real bytes from the
-        // decoder, so growth is bounded by the actual input length and it keeps its inline buffer
-        // for the common small case. (State vector / block decoding use `try_reserve` directly.)
+        // aborts under a hard memory limit. Let the `SmallVec` grow on push so growth is bounded
+        // by actual input bytes and the inline buffer is kept for the common small case.
         let mut ranges = IdRanges::new();
         for _ in 0..len {
             ranges.insert(Range::decode(decoder)?);
         }
         Ok(ranges)
+    }
+}
+
+impl Decode for IdRanges<()> {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+        let mut total_ranges = 0usize;
+        Self::decode_with_limits(decoder, &DecodeLimits::unlimited(), &mut total_ranges)
     }
 }
 
@@ -229,6 +240,7 @@ impl IdSet {
         Self::default()
     }
 
+    #[allow(clippy::should_implement_trait)]
     pub fn from_iter<I1, I2>(iter: I1) -> Self
     where
         I1: IntoIterator<Item = (ClientID, I2)>,
@@ -291,27 +303,27 @@ impl IdSet {
     }
 
     /// Merges another ID set into a current one, combining their information about observed ID
-    /// ranges. Per-client [IdRange] merge maintains the canonical invariant on its own, so no
+    /// ranges. Per-client `IdRange` merge maintains the canonical invariant on its own, so no
     /// trailing squash is needed.
     pub fn merge_with(&mut self, other: Self) {
         self.0.merge_with(&other.0);
     }
 
     /// Merges another ID set with a current one, returning a new set as a result. Information
-    /// about observed ID ranges will be combined. Per-client [IdRange] merge maintains
+    /// about observed ID ranges will be combined. Per-client `IdRange` merge maintains
     /// the canonical invariant on its own, so no trailing squash is needed.
     pub fn merge(&self, other: &Self) -> Self {
         Self(self.0.merge(&other.0))
     }
 
-    /// Removes from `self` every clock range covered by `other`. Per-client [IdRange]s are
+    /// Removes from `self` every clock range covered by `other`. Per-client `IdRange`s are
     /// excluded individually; clients absent from `other` are left untouched.
     pub fn diff_with(&mut self, other: &Self) {
         self.0.diff_with(&other.0);
     }
 
     /// Removes from `self` every clock range covered by `other`, returning new set as a result.
-    /// Per-client [IdRange]s are excluded individually; clients absent from `other`
+    /// Per-client `IdRange`s are excluded individually; clients absent from `other`
     /// are left untouched.
     pub fn diff(&self, other: &Self) -> Self {
         Self(self.0.diff(&other.0))
@@ -323,13 +335,13 @@ impl IdSet {
         self.0.intersect_with(&other.0);
     }
 
-    /// Returns a new ID set, which holds [IdRange]s which are present in both current set and
+    /// Returns a new ID set, which holds `IdRange`s which are present in both current set and
     /// the other one. Ranges not present in both of the inputs at the same time will be removed.
     pub fn intersect(&self, other: &Self) -> Self {
         Self(self.0.intersect(&other.0))
     }
 
-    /// Remove a given range of elements from the current [IdSet]. If the client's [IdRange]
+    /// Remove a given range of elements from the current [IdSet]. If the client's `IdRange`
     /// becomes empty as a result, the client entry is dropped from the set entirely.
     pub fn remove_range(&mut self, range: &BlockRange) {
         if let Entry::Occupied(mut e) = self.0.entry(range.client) {
@@ -357,23 +369,37 @@ impl Encode for IdSet {
     }
 }
 
-impl Decode for IdSet {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+impl IdSet {
+    /// Decodes an [`IdSet`] while enforcing [`DecodeLimits`].
+    pub fn decode_with_limits<D: Decoder>(
+        decoder: &mut D,
+        limits: &DecodeLimits,
+    ) -> Result<Self, Error> {
         let mut set = Self::new();
-        let client_len: u32 = decoder.read_var()?;
+        let client_len = decoder.read_var::<u32>()? as usize;
+        if client_len > limits.max_clients || client_len > limits.max_decoded_elements {
+            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+        }
+        let mut total_ranges = 0usize;
         let mut i = 0;
         while i < client_len {
             decoder.reset_ds_cur_val();
             let client: u64 = decoder.read_var()?;
             let client = ClientID::try_new(client)
                 .ok_or(Error::Malformed(MalformedKind::InvalidClientId))?;
-            let range = IdRange::decode(decoder)?;
+            let range = IdRange::decode_with_limits(decoder, limits, &mut total_ranges)?;
             if !range.is_empty() {
                 set.insert_range(client, range);
             }
             i += 1;
         }
         Ok(set)
+    }
+}
+
+impl Decode for IdSet {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+        Self::decode_with_limits(decoder, &DecodeLimits::unlimited())
     }
 }
 
@@ -499,17 +525,18 @@ impl DeleteSet for IdSet {
                     (blocks.len() - 1).min(1 + blocks.find_index(r.end - 1).unwrap_or_default());
                 let mut block = &blocks[si];
 
-                let mut valid_range = usize::MAX..usize::MIN;
+                let mut min_idx = usize::MAX;
+                let mut max_idx = 0usize;
 
                 while si > 0 && block.clock_start() >= r.start {
-                    valid_range.start = valid_range.start.min(si);
-                    valid_range.end = valid_range.end.max(si);
+                    min_idx = min_idx.min(si);
+                    max_idx = max_idx.max(si);
                     si -= 1;
                     block = &blocks[si];
                 }
 
-                if valid_range.start != usize::MAX && valid_range.end != usize::MIN {
-                    blocks.squash_left_range_compaction(valid_range.start..=valid_range.end);
+                if min_idx != usize::MAX && min_idx <= max_idx {
+                    blocks.squash_left_range_compaction(min_idx..=max_idx);
                 }
             }
         }
@@ -618,6 +645,7 @@ impl<'ds> TxnIterator for Blocks<'ds> {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init, clippy::field_reassign_with_default)]
 pub(crate) mod test {
     use crate::block::{BlockRange, ClientID, ItemContent};
     use crate::id_set::{DeleteSet, IdRange, IdSet};

@@ -156,6 +156,7 @@ impl<F> Default for Observer<F> {
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
 mod test {
     use std::sync::atomic::{AtomicI32, AtomicU32, Ordering};
     use std::sync::mpsc::channel;

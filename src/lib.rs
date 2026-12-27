@@ -1,3 +1,6 @@
+#![deny(unsafe_op_in_unsafe_fn)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
 //! `myoxus-yrs` is the Myoxus-maintained fork of [Yrs](https://github.com/y-crdt/y-crdt),
 //! based on Yrs 0.28.2. The Cargo package is `myoxus-yrs`; its Rust crate name remains `yrs`.
 //! It implements the [Yjs](https://github.com/yjs/yjs) CRDT using **Shared Types**.
@@ -12,9 +15,9 @@
 //! # Features
 //!
 //! - `small-client` this feature is used for compatibility with older versions of
-//!    yrs (v0.26 and below) and yjs (pre v14). It uses 32bit [crate::ClientID]. The current default
-//!    uses 53-bit (max safe integer number in JavaScript/Yjs).
-//! - `weak` this feature enables weak references and quotations (see: [crate::WeakRef]).
+//!   yrs (v0.26 and below) and yjs (pre v14). It uses 32bit [crate::ClientID]. The current default
+//!   uses 53-bit (max safe integer number in JavaScript/Yjs).
+//! - `weak` this feature enables weak references and quotations (see `WeakRef`).
 //! - `sync` this feature modifies observers callback constraints to use `Send` and `Sync` traits.
 //!   These are required when using yrs features in multithreaded environments.
 //!
@@ -91,7 +94,7 @@
 //!    so far. This [StateVector] can be later serialized and passed to the remote collaborator. This
 //!    collaborator can then deserialize it back and [generate an update](ReadTxn::encode_diff) which
 //!    will contain all new changes performed since provided state vector. Finally this update can
-//!    be passed back to the requester, [deserialized](Update::decode) and integrated into a document
+//!    be passed back to the requester, [deserialized](crate::updates::decoder::Decode::decode) and integrated into a document
 //!    store via [TransactionMut::apply_update].
 //! 2. Another propagation mechanism relies on subscribing to [Doc::observe_update_v1] or
 //!    [Doc::observe_update_v2] events, which will be fired whenever an referenced document will
@@ -240,12 +243,12 @@
 //! usage of weak links - they offer you a way to reference to values existing in other parts of
 //! the document (also other collections):
 //!
-//! - [Map] elements can be references via [Map::link] method.
-//! - Other collections like text and arrays, can quote entire ranges of values via [Quotable::quote]
+//! - [Map] elements can be references via `Map::link` method.
+//! - Other collections like text and arrays, can quote entire ranges of values via `Quotable::quote`
 //!   method.
 //!
-//! Both of these methods return a [WeakPrelim] struct can be integrated as an input value in other
-//! collections and convert into [WeakRef] shared type.
+//! Both of these methods return a `WeakPrelim` struct can be integrated as an input value in other
+//! collections and convert into `WeakRef` shared type.
 //!
 //! ```rust
 //! #[cfg(feature = "weak")]
@@ -349,8 +352,8 @@
 //! ```
 //!
 //! > Keep in mind, that in order to serve its purpose, undo manager may need to implicitly create
-//! transactions over underlying [Doc] - for that reason make sure that no other transaction is
-//! active while calling methods like [UndoManager::undo] or [UndoManager::redo].
+//! > transactions over underlying [Doc] - for that reason make sure that no other transaction is
+//! > active while calling methods like [UndoManager::undo] or [UndoManager::redo].
 //!
 //! It's important to understand a context, in which [UndoManager] operates:
 //!
@@ -439,7 +442,7 @@
 //!   to make conflict resolution algorithm deterministic.
 //! - Yrs also provides support fo XML nodes in form of [XmlElementRef], [XmlTextRef] and [XmlFragmentRef].
 //!
-//! Underneath all of these types are represented by the same abstract [types::Branch] type. Each
+//! Underneath all of these types are represented by the same abstract [crate::branch::Branch] type. Each
 //! branch is always capable of working as both indexed sequence of elements and a map. In practice
 //! specialized shared types are actually projections over branch type and can be used interchangeably
 //! if needed, i.e.: [XmlElementRef] can be also interpreted as [MapRef], in which case the collection
@@ -712,7 +715,8 @@ pub use crate::types::GetString;
 pub use crate::types::Observable;
 pub use crate::types::RootRef;
 pub use crate::types::SharedRef;
-pub use crate::update::Update;
+pub use crate::update::{Update, UpdateSummary};
+pub use crate::updates::decoder::DecodeLimits;
 
 #[deprecated(since = "0.19.0", note = "Use `yrs::Out` instead")]
 pub type Value = Out;
@@ -721,14 +725,14 @@ pub type UndoManager = crate::undo::UndoManager<()>;
 pub type Uuid = std::sync::Arc<str>;
 
 /// Generate random v4 UUID.
-/// (See: https://www.rfc-editor.org/rfc/rfc4122#section-4.4)
+/// (See: <https://www.rfc-editor.org/rfc/rfc4122#section-4.4>)
 pub fn uuid_v4() -> Uuid {
     let mut rand = fastrand::Rng::new();
     uuid_v4_from(rand.u128(..))
 }
 
 /// Generate random v4 UUID.
-/// (See: https://www.rfc-editor.org/rfc/rfc4122#section-4.4)
+/// (See: <https://www.rfc-editor.org/rfc/rfc4122#section-4.4>)
 pub fn uuid_v4_from(value: u128) -> Uuid {
     let uuid = value & 0xFFFFFFFFFFFF4FFFBFFFFFFFFFFFFFFF | 0x40008000000000000000;
     let src = uuid.to_be_bytes();
@@ -745,22 +749,22 @@ pub fn uuid_v4_from(value: u128) -> Uuid {
     dst[5] = HEX[(src[2] & 0x0f) as usize];
     dst[6] = HEX[(src[3] >> 4) as usize];
     dst[7] = HEX[(src[3] & 0x0f) as usize];
-    dst[8] = '-' as u8;
+    dst[8] = b'-';
     dst[9] = HEX[(src[4] >> 4) as usize];
     dst[10] = HEX[(src[4] & 0x0f) as usize];
     dst[11] = HEX[(src[5] >> 4) as usize];
     dst[12] = HEX[(src[5] & 0x0f) as usize];
-    dst[13] = '-' as u8;
+    dst[13] = b'-';
     dst[14] = HEX[(src[6] >> 4) as usize];
     dst[15] = HEX[(src[6] & 0x0f) as usize];
     dst[16] = HEX[(src[7] >> 4) as usize];
     dst[17] = HEX[(src[7] & 0x0f) as usize];
-    dst[18] = '-' as u8;
+    dst[18] = b'-';
     dst[19] = HEX[(src[8] >> 4) as usize];
     dst[20] = HEX[(src[8] & 0x0f) as usize];
     dst[21] = HEX[(src[9] >> 4) as usize];
     dst[22] = HEX[(src[9] & 0x0f) as usize];
-    dst[23] = '-' as u8;
+    dst[23] = b'-';
     dst[24] = HEX[(src[10] >> 4) as usize];
     dst[25] = HEX[(src[10] & 0x0f) as usize];
     dst[26] = HEX[(src[11] >> 4) as usize];

@@ -11,7 +11,7 @@ where
     where
         T: 'a;
 
-    /// Evaluate JSON path on the current transaction, starting from current transaction [Doc] as
+    /// Evaluate JSON path on the current transaction, starting from current transaction [crate::Doc] as
     /// its root.
     ///
     /// # Example
@@ -145,16 +145,16 @@ fn member_union_iter<'a, T: ReadTxn>(
     match value {
         Some(Out::Any(Any::Map(map))) => {
             let iter = members
-                .into_iter()
+                .iter()
                 .flat_map(move |key| map.get(*key).cloned().map(Out::Any));
             Some(Box::new(iter))
         }
         Some(Out::YMap(map)) => {
-            let iter = members.into_iter().flat_map(move |key| map.get(txn, *key));
+            let iter = members.iter().flat_map(move |key| map.get(txn, key));
             Some(Box::new(iter))
         }
         None => {
-            let iter = members.into_iter().flat_map(move |key| txn.get(key));
+            let iter = members.iter().flat_map(move |key| txn.get(key));
             Some(Box::new(iter))
         }
         _ => None,
@@ -168,7 +168,7 @@ fn index_union_iter<'a, T: ReadTxn>(
 ) -> Option<Box<dyn Iterator<Item = Out> + 'a>> {
     match value {
         Some(Out::Any(Any::Array(array))) => {
-            let iter = indices.into_iter().flat_map(move |i| {
+            let iter = indices.iter().flat_map(move |i| {
                 resolve_index_usize(array.len(), *i)
                     .and_then(|idx| array.get(idx).cloned().map(Out::Any))
             });
@@ -177,20 +177,20 @@ fn index_union_iter<'a, T: ReadTxn>(
         Some(Out::YArray(array)) => {
             let len = array.len(txn);
             let iter = indices
-                .into_iter()
+                .iter()
                 .flat_map(move |i| resolve_index_u32(len, *i).and_then(|idx| array.get(txn, idx)));
             Some(Box::new(iter))
         }
         Some(Out::YXmlFragment(xml)) => {
             let len = xml.len(txn);
-            let iter = indices.into_iter().flat_map(move |i| {
+            let iter = indices.iter().flat_map(move |i| {
                 resolve_index_u32(len, *i).and_then(|idx| xml.get(txn, idx).map(Out::from))
             });
             Some(Box::new(iter))
         }
         Some(Out::YXmlElement(xml)) => {
             let len = xml.len(txn);
-            let iter = indices.into_iter().flat_map(move |i| {
+            let iter = indices.iter().flat_map(move |i| {
                 resolve_index_u32(len, *i).and_then(|idx| xml.get(txn, idx).map(Out::from))
             });
             Some(Box::new(iter))
@@ -212,7 +212,7 @@ where
     fn new(txn: &'a T, path: &'a [JsonPathToken<'a>]) -> Self {
         Self {
             txn,
-            pattern: path.as_ref(),
+            pattern: path,
             frame: ExecutionFrame::new(None, 0, None),
         }
     }
@@ -255,7 +255,7 @@ where
                     JsonPathToken::Root => self.frame.current = None,
                     JsonPathToken::Current => { /* do nothing */ }
                     JsonPathToken::Member(key) => {
-                        if let Some(value) = get_member(self.txn, self.frame.current.as_ref(), *key)
+                        if let Some(value) = get_member(self.txn, self.frame.current.as_ref(), key)
                         {
                             self.frame.current = Some(value);
                         } else {
@@ -300,7 +300,7 @@ where
                     }
                     JsonPathToken::MemberUnion(members) => {
                         if let Some(iter) =
-                            member_union_iter(self.txn, self.frame.current.clone(), &members)
+                            member_union_iter(self.txn, self.frame.current.clone(), members)
                         {
                             self.frame.iter = Some(iter);
                             continue 'outer;
@@ -309,7 +309,7 @@ where
                     }
                     JsonPathToken::IndexUnion(indices) => {
                         if let Some(iter) =
-                            index_union_iter(self.txn, self.frame.current.clone(), &indices)
+                            index_union_iter(self.txn, self.frame.current.clone(), indices)
                         {
                             self.frame.iter = Some(iter);
                             continue 'outer;

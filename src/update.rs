@@ -1,37 +1,546 @@
+use crate::any::Any;
 use crate::block::{
-    Block, BlockRange, ClientID, Item, ItemContent, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER,
-    HAS_ORIGIN, HAS_PARENT_SUB, HAS_RIGHT_ORIGIN,
+    split_str, Block, BlockRange, ClientID, Item, ItemContent, SplittableString,
+    BLOCK_GC_REF_NUMBER, BLOCK_ITEM_ANY_REF_NUMBER, BLOCK_ITEM_BINARY_REF_NUMBER,
+    BLOCK_ITEM_DELETED_REF_NUMBER, BLOCK_ITEM_DOC_REF_NUMBER, BLOCK_ITEM_EMBED_REF_NUMBER,
+    BLOCK_ITEM_FORMAT_REF_NUMBER, BLOCK_ITEM_JSON_REF_NUMBER, BLOCK_ITEM_STRING_REF_NUMBER,
+    BLOCK_ITEM_TYPE_REF_NUMBER, BLOCK_SKIP_REF_NUMBER, HAS_ORIGIN, HAS_PARENT_SUB,
+    HAS_RIGHT_ORIGIN,
 };
-use crate::branch::BranchPtr;
-use crate::encoding::read::{Error, MalformedKind};
+use crate::branch::{Branch, BranchPtr};
+use crate::doc::{Doc, OffsetKind, Options};
+use crate::encoding::read::{Cursor, Error, MalformedKind};
 use crate::error::UpdateError;
 use crate::id_set::IdSet;
 use crate::store::Store;
 use crate::transaction::TransactionMut;
 use crate::types::{TypePtr, TypeRef};
-use crate::updates::decoder::{Decode, Decoder};
+use crate::updates::decoder::{Decode, DecodeLimits, Decoder, DecoderV1, DecoderV2};
 use crate::updates::encoder::{Encode, Encoder};
 use crate::utils::client_hasher::ClientHasher;
 use crate::{StateVector, ID};
 use smallvec::SmallVec;
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 use std::sync::Arc;
 
+/// Wire-level parent reference for unintegrated update items.
+/// Contains only pure value types so [`Update`] is unconditionally `Send + Sync`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WireParent {
+    Unknown,
+    Named(Arc<str>),
+    ID(ID),
+}
+
+impl WireParent {
+    fn into_type_ptr(self) -> TypePtr {
+        match self {
+            WireParent::Unknown => TypePtr::Unknown,
+            WireParent::Named(name) => TypePtr::Named(name),
+            WireParent::ID(id) => TypePtr::ID(id),
+        }
+    }
+}
+
+/// Wire-level item content for unintegrated update items.
+/// Decouples decoded updates from live [`Branch`] observers and [`Doc`] handles so [`Update`]
+/// is unconditionally `Send + Sync` under all feature configurations.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WireContent {
+    Any(Vec<Any>),
+    Binary(Vec<u8>),
+    Deleted(u32),
+    Doc(Options),
+    Json(Vec<String>),
+    Embed(Box<Any>),
+    Format(Arc<str>, Box<Any>),
+    String(SplittableString),
+    Type(TypeRef),
+}
+
+impl WireContent {
+    pub(crate) fn get_ref_number(&self) -> u8 {
+        match self {
+            WireContent::Any(_) => BLOCK_ITEM_ANY_REF_NUMBER,
+            WireContent::Binary(_) => BLOCK_ITEM_BINARY_REF_NUMBER,
+            WireContent::Deleted(_) => BLOCK_ITEM_DELETED_REF_NUMBER,
+            WireContent::Doc(_) => BLOCK_ITEM_DOC_REF_NUMBER,
+            WireContent::Json(_) => BLOCK_ITEM_JSON_REF_NUMBER,
+            WireContent::Embed(_) => BLOCK_ITEM_EMBED_REF_NUMBER,
+            WireContent::Format(_, _) => BLOCK_ITEM_FORMAT_REF_NUMBER,
+            WireContent::String(_) => BLOCK_ITEM_STRING_REF_NUMBER,
+            WireContent::Type(_) => BLOCK_ITEM_TYPE_REF_NUMBER,
+        }
+    }
+
+    pub(crate) fn len_utf16(&self) -> u32 {
+        match self {
+            WireContent::Deleted(len) => *len,
+            WireContent::String(s) => s.len_utf16() as u32,
+            WireContent::Any(v) => v.len() as u32,
+            WireContent::Json(v) => v.len() as u32,
+            WireContent::Binary(_)
+            | WireContent::Doc(_)
+            | WireContent::Embed(_)
+            | WireContent::Format(_, _)
+            | WireContent::Type(_) => 1,
+        }
+    }
+
+    pub(crate) fn decode_with_limits<D: Decoder>(
+        decoder: &mut D,
+        ref_num: u8,
+        limits: &DecodeLimits,
+    ) -> Result<Self, Error> {
+        match ref_num & 0b1111 {
+            BLOCK_ITEM_DELETED_REF_NUMBER => Ok(WireContent::Deleted(decoder.read_len()?)),
+            BLOCK_ITEM_JSON_REF_NUMBER => {
+                let len = decoder.read_len()? as usize;
+                if len > limits.max_any_entries || len > limits.max_decoded_elements {
+                    return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                }
+                let mut buf = Vec::new();
+                buf.try_reserve(len.min(1024))?;
+                for _ in 0..len {
+                    let s = decoder.read_string()?;
+                    if s.len() > limits.max_string_bytes {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                    buf.push(s.to_owned());
+                }
+                Ok(WireContent::Json(buf))
+            }
+            BLOCK_ITEM_BINARY_REF_NUMBER => {
+                let bytes = decoder.read_buf()?;
+                if bytes.len() > limits.max_binary_bytes {
+                    return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                }
+                Ok(WireContent::Binary(bytes.to_owned()))
+            }
+            BLOCK_ITEM_STRING_REF_NUMBER => {
+                let s = decoder.read_string()?;
+                if s.len() > limits.max_string_bytes {
+                    return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                }
+                Ok(WireContent::String(s.into()))
+            }
+            BLOCK_ITEM_EMBED_REF_NUMBER => Ok(WireContent::Embed(Box::new(
+                decoder.read_json_with_limits(limits)?,
+            ))),
+            BLOCK_ITEM_FORMAT_REF_NUMBER => {
+                let key = decoder.read_key()?;
+                if key.len() > limits.max_string_bytes {
+                    return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                }
+                let val = decoder.read_json_with_limits(limits)?;
+                Ok(WireContent::Format(key, Box::new(val)))
+            }
+            BLOCK_ITEM_TYPE_REF_NUMBER => {
+                let type_ref = TypeRef::decode(decoder)?;
+                if let TypeRef::XmlElement(name) = &type_ref {
+                    if name.len() > limits.max_string_bytes {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                }
+                Ok(WireContent::Type(type_ref))
+            }
+            BLOCK_ITEM_ANY_REF_NUMBER => {
+                let len = decoder.read_len()? as usize;
+                if len > limits.max_any_entries || len > limits.max_decoded_elements {
+                    return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                }
+                let mut values = Vec::new();
+                values.try_reserve(len.min(1024))?;
+                for _ in 0..len {
+                    values.push(decoder.read_any_with_limits(limits)?);
+                }
+                Ok(WireContent::Any(values))
+            }
+            BLOCK_ITEM_DOC_REF_NUMBER => {
+                let mut options = Options::decode(decoder)?;
+                if options.guid.len() > limits.max_string_bytes {
+                    return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                }
+                if let Some(collection_id) = &options.collection_id {
+                    if collection_id.len() > limits.max_string_bytes {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                }
+                options.should_load = options.should_load || options.auto_load;
+                Ok(WireContent::Doc(options))
+            }
+            _ => Err(Error::UnexpectedValue),
+        }
+    }
+
+    fn encode_slice<E: Encoder>(&self, encoder: &mut E, start: u32, end: u32) {
+        match self {
+            WireContent::Deleted(_) => encoder.write_len(end - start + 1),
+            WireContent::Binary(buf) => encoder.write_buf(buf),
+            WireContent::String(s) => {
+                let slice = if start != 0 {
+                    let (_, right) = split_str(s, start as usize, OffsetKind::Utf16);
+                    right
+                } else {
+                    Cow::Borrowed(s.as_str())
+                };
+                let slice = if end as usize + 1 < s.len_utf16() {
+                    let (left, _) =
+                        split_str(&slice, (end - start + 1) as usize, OffsetKind::Utf16);
+                    Cow::Owned(left.into_owned())
+                } else {
+                    slice
+                };
+                encoder.write_string(&slice)
+            }
+            WireContent::Embed(s) => encoder.write_json(s),
+            WireContent::Json(s) => {
+                encoder.write_len(end - start + 1);
+                for i in start..=end {
+                    encoder.write_string(s[i as usize].as_str())
+                }
+            }
+            WireContent::Format(k, v) => {
+                encoder.write_key(k.as_ref());
+                encoder.write_json(v.as_ref());
+            }
+            WireContent::Type(type_ref) => {
+                type_ref.encode(encoder);
+            }
+            WireContent::Any(any) => {
+                encoder.write_len(end - start + 1);
+                for i in start..=end {
+                    encoder.write_any(&any[i as usize]);
+                }
+            }
+            WireContent::Doc(options) => options.encode(encoder),
+        }
+    }
+
+    fn splice(&mut self, offset: usize) -> Option<WireContent> {
+        match self {
+            WireContent::Any(value) => {
+                let (left, right) = value.split_at(offset);
+                let left = left.to_vec();
+                let right = right.to_vec();
+                *self = WireContent::Any(left);
+                Some(WireContent::Any(right))
+            }
+            WireContent::String(string) => {
+                let (left, right) = split_str(string, offset, OffsetKind::Utf16);
+                let left: SplittableString = left.as_ref().into();
+                let right: SplittableString = right.as_ref().into();
+                *self = WireContent::String(left);
+                Some(WireContent::String(right))
+            }
+            WireContent::Deleted(len) => {
+                let right = WireContent::Deleted(*len - offset as u32);
+                *len = offset as u32;
+                Some(right)
+            }
+            WireContent::Json(value) => {
+                let (left, right) = value.split_at(offset);
+                let left = left.to_vec();
+                let right = right.to_vec();
+                *self = WireContent::Json(left);
+                Some(WireContent::Json(right))
+            }
+            _ => None,
+        }
+    }
+
+    fn into_live_content(self) -> ItemContent {
+        match self {
+            WireContent::Any(v) => ItemContent::Any(v),
+            WireContent::Binary(v) => ItemContent::Binary(v),
+            WireContent::Deleted(len) => ItemContent::Deleted(len),
+            WireContent::Doc(options) => ItemContent::Doc(Doc::with_options(options)),
+            WireContent::Json(v) => ItemContent::JSON(v),
+            WireContent::Embed(v) => ItemContent::Embed(*v),
+            WireContent::Format(k, v) => ItemContent::Format(k, v),
+            WireContent::String(s) => ItemContent::String(s),
+            WireContent::Type(type_ref) => ItemContent::Type(Branch::new(type_ref)),
+        }
+    }
+
+    fn any_nesting_depth(&self) -> usize {
+        match self {
+            WireContent::Any(values) => values.iter().map(Any::nesting_depth).max().unwrap_or(0),
+            WireContent::Embed(val) | WireContent::Format(_, val) => val.nesting_depth(),
+            _ => 0,
+        }
+    }
+}
+
+/// Wire-level unintegrated item held inside [`Update`].
+#[derive(Debug, Clone)]
+pub(crate) struct WireItem {
+    pub(crate) id: ID,
+    pub(crate) len: u32,
+    pub(crate) origin: Option<ID>,
+    pub(crate) right_origin: Option<ID>,
+    pub(crate) parent: WireParent,
+    pub(crate) parent_sub: Option<Arc<str>>,
+    pub(crate) content: WireContent,
+}
+
+impl WireItem {
+    pub(crate) fn new(
+        id: ID,
+        origin: Option<ID>,
+        right_origin: Option<ID>,
+        parent: WireParent,
+        parent_sub: Option<Arc<str>>,
+        content: WireContent,
+    ) -> Option<Box<Self>> {
+        let len = content.len_utf16();
+        if len == 0 {
+            return None;
+        }
+        Some(Box::new(Self {
+            id,
+            len,
+            origin,
+            right_origin,
+            parent,
+            parent_sub,
+            content,
+        }))
+    }
+
+    #[inline]
+    pub(crate) fn is_deleted(&self) -> bool {
+        matches!(self.content, WireContent::Deleted(_))
+    }
+
+    fn info(&self) -> u8 {
+        let mut info = self.content.get_ref_number() & 0b1111;
+        if self.origin.is_some() {
+            info |= HAS_ORIGIN;
+        }
+        if self.right_origin.is_some() {
+            info |= HAS_RIGHT_ORIGIN;
+        }
+        if self.parent_sub.is_some() {
+            info |= HAS_PARENT_SUB;
+        }
+        info
+    }
+
+    fn encode_with_offset<E: Encoder>(&self, encoder: &mut E, offset: u32) {
+        let mut info = self.info();
+        let origin = if offset == 0 {
+            self.origin
+        } else {
+            Some(ID::new(self.id.client, self.id.clock + offset - 1))
+        };
+        if origin.is_some() {
+            info |= HAS_ORIGIN;
+        }
+        let cant_copy_parent_info = info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0;
+        encoder.write_info(info);
+        if let Some(origin_id) = origin {
+            encoder.write_left_id(&origin_id);
+        }
+        if let Some(right_origin_id) = self.right_origin.as_ref() {
+            encoder.write_right_id(right_origin_id);
+        }
+        if cant_copy_parent_info {
+            match &self.parent {
+                WireParent::Named(name) => {
+                    encoder.write_parent_info(true);
+                    encoder.write_string(name);
+                }
+                WireParent::ID(id) => {
+                    encoder.write_parent_info(false);
+                    encoder.write_left_id(id);
+                }
+                WireParent::Unknown => {
+                    panic!("Couldn't get item's parent")
+                }
+            }
+            if let Some(parent_sub) = self.parent_sub.as_ref() {
+                encoder.write_string(parent_sub.as_ref());
+            }
+        }
+        self.content.encode_slice(encoder, offset, self.len - 1);
+    }
+
+    fn split_off(&mut self, offset: u32) -> Option<Box<WireItem>> {
+        if offset == 0 || offset >= self.len {
+            return None;
+        }
+        let client = self.id.client;
+        let clock = self.id.clock;
+        let len = self.len;
+        let content = self.content.splice(offset as usize)?;
+        self.len = offset;
+        Some(Box::new(WireItem {
+            id: ID::new(client, clock + offset),
+            len: len - offset,
+            origin: Some(ID::new(client, clock + offset - 1)),
+            right_origin: self.right_origin,
+            content,
+            parent: self.parent.clone(),
+            parent_sub: self.parent_sub.clone(),
+        }))
+    }
+
+    pub(crate) fn into_live_item(self) -> Box<Item> {
+        Item::new(
+            self.id,
+            None,
+            self.origin,
+            None,
+            self.right_origin,
+            self.parent.into_type_ptr(),
+            self.parent_sub,
+            self.content.into_live_content(),
+        )
+        .expect("WireItem always has non-zero length")
+    }
+}
+
+/// Wire-level unintegrated block held inside [`Update`].
+#[derive(Debug, Clone)]
+pub(crate) enum WireBlock {
+    Item(Box<WireItem>),
+    Skip(BlockRange),
+    GC(BlockRange),
+}
+
+impl From<Box<WireItem>> for WireBlock {
+    fn from(item: Box<WireItem>) -> Self {
+        WireBlock::Item(item)
+    }
+}
+
+impl PartialEq for WireBlock {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (WireBlock::Item(a), WireBlock::Item(b)) => a.id == b.id,
+            (WireBlock::GC(a), WireBlock::GC(b)) => a == b,
+            (WireBlock::Skip(a), WireBlock::Skip(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl WireBlock {
+    #[inline]
+    pub(crate) fn id(&self) -> ID {
+        match self {
+            WireBlock::Item(item) => item.id,
+            WireBlock::GC(r) | WireBlock::Skip(r) => r.id(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn client(&self) -> ClientID {
+        match self {
+            WireBlock::Item(item) => item.id.client,
+            WireBlock::GC(r) | WireBlock::Skip(r) => r.client,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> u32 {
+        match self {
+            WireBlock::Item(item) => item.len,
+            WireBlock::GC(r) | WireBlock::Skip(r) => r.len,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn clock_start(&self) -> u32 {
+        self.id().clock
+    }
+
+    #[inline]
+    pub(crate) fn next_clock(&self) -> u32 {
+        self.id().clock + self.len()
+    }
+
+    #[inline]
+    pub(crate) fn clock_range(&self) -> (u32, u32) {
+        let start = self.id().clock;
+        (start, start + self.len() - 1)
+    }
+
+    #[inline]
+    pub(crate) fn range(&self) -> BlockRange {
+        match self {
+            WireBlock::Item(item) => BlockRange::new(item.id, item.len),
+            WireBlock::GC(r) | WireBlock::Skip(r) => *r,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_skip(&self) -> bool {
+        matches!(self, WireBlock::Skip(_))
+    }
+
+    pub(crate) fn try_squash(&mut self, other: &WireBlock) -> bool {
+        match (self, other) {
+            (WireBlock::Skip(a), WireBlock::Skip(b)) | (WireBlock::GC(a), WireBlock::GC(b)) => {
+                if a.client == b.client && a.clock.checked_add(a.len) == Some(b.clock) {
+                    if let Some(new_len) = a.len.checked_add(b.len) {
+                        a.len = new_len;
+                        return true;
+                    }
+                }
+                false
+            }
+            _ => false,
+        }
+    }
+
+    pub(crate) fn splice(&mut self, offset: u32) -> Option<Self> {
+        if offset == 0 {
+            return None;
+        }
+        match self {
+            WireBlock::Item(x) => Some(WireBlock::Item(x.split_off(offset)?)),
+            WireBlock::Skip(x) => Some(WireBlock::Skip(x.slice(offset))),
+            WireBlock::GC(x) => Some(WireBlock::GC(x.slice(offset))),
+        }
+    }
+
+    pub(crate) fn encode_with_offset<E: Encoder>(&self, encoder: &mut E, offset: u32) {
+        match self {
+            WireBlock::Item(item) => item.encode_with_offset(encoder, offset),
+            WireBlock::Skip(x) => {
+                encoder.write_info(BLOCK_SKIP_REF_NUMBER);
+                encoder.write_var(x.len - offset);
+            }
+            WireBlock::GC(x) => {
+                encoder.write_info(BLOCK_GC_REF_NUMBER);
+                encoder.write_len(x.len - offset);
+            }
+        }
+    }
+
+    pub(crate) fn into_live_block(self) -> Block {
+        match self {
+            WireBlock::Item(item) => Block::Item(item.into_live_item()),
+            WireBlock::Skip(r) => Block::Skip(r),
+            WireBlock::GC(r) => Block::GC(r),
+        }
+    }
+}
+
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct BlockSet {
-    pub(crate) clients: HashMap<ClientID, VecDeque<Block>, BuildHasherDefault<ClientHasher>>,
+    pub(crate) clients: HashMap<ClientID, VecDeque<WireBlock>, BuildHasherDefault<ClientHasher>>,
 }
 
 impl BlockSet {
-    /**
-    @todo this should be refactored.
-    I'm currently using this to add blocks to the Update
-    */
-    pub(crate) fn add_block(&mut self, block: Block) {
-        let e = self.clients.entry(*block.client()).or_default();
+    pub(crate) fn add_block(&mut self, block: WireBlock) {
+        let e = self.clients.entry(block.client()).or_default();
         e.push_back(block);
     }
 
@@ -45,6 +554,7 @@ impl BlockSet {
         IntoBlocks::new(self, ignore_skip)
     }
 
+    #[allow(dead_code)]
     pub fn as_id_set(&self) -> IdSet {
         let mut inserts = IdSet::default();
 
@@ -109,7 +619,7 @@ impl BlockSet {
                     structs.len()
                 };
                 structs[start_index] =
-                    Block::Skip(BlockRange::new(ID::new(client_id, start), end - start));
+                    WireBlock::Skip(BlockRange::new(ID::new(client_id, start), end - start));
                 if end_index - start_index > 1 {
                     structs.drain((start_index + 1)..end_index);
                 }
@@ -117,7 +627,7 @@ impl BlockSet {
         }
     }
 
-    fn split_at(blocks: &mut VecDeque<Block>, clock: u32) -> usize {
+    fn split_at(blocks: &mut VecDeque<WireBlock>, clock: u32) -> usize {
         let Some(mut index) = Self::find_index(blocks, clock) else {
             return blocks.len();
         };
@@ -130,7 +640,7 @@ impl BlockSet {
         index
     }
 
-    fn find_index(blocks: &VecDeque<Block>, clock: u32) -> Option<usize> {
+    fn find_index(blocks: &VecDeque<WireBlock>, clock: u32) -> Option<usize> {
         if blocks.is_empty() {
             return None;
         }
@@ -159,12 +669,33 @@ impl BlockSet {
     }
 }
 
+/// Lightweight structural metadata summary of a decoded [`Update`], computed without allocating
+/// a [`Doc`]. Enables servers to inspect, validate, and classify incoming updates before
+/// integrating them into a live document.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateSummary {
+    /// Per-client `(min_clock, max_clock_end)` bounds covered by non-skip blocks in this update.
+    pub client_ranges: BTreeMap<ClientID, (u32, u32)>,
+    /// Total number of blocks (items, GC ranges, and skip ranges) in this update.
+    pub block_count: usize,
+    /// Total number of item blocks in this update (excluding skip and GC ranges).
+    pub item_count: usize,
+    /// Whether this update carries a non-empty delete set.
+    pub has_delete_set: bool,
+    /// Total number of ranges across all clients in the delete set.
+    pub delete_range_count: usize,
+    /// Maximum nesting depth observed across both parent-ID chains within the update
+    /// and nested [`Any`] payloads.
+    pub max_nesting_depth: usize,
+}
+
 /// Update type which contains an information about all decoded blocks which are incoming from a
 /// remote peer. Since these blocks are not yet integrated into current document's block store,
 /// they still may require repairing before doing so as they don't contain full data about their
 /// relations.
 ///
-/// Update is conceptually similar to a block store itself, however the work patters are different.
+/// Decoded updates store pure wire values without live document or observer handles, so `Update`
+/// is unconditionally `Send + Sync` regardless of crate feature flags.
 #[derive(Default, PartialEq)]
 pub struct Update {
     pub(crate) blocks: BlockSet,
@@ -182,6 +713,167 @@ impl Update {
         Self::default()
     }
 
+    /// Decodes an [`Update`] from any lib0 decoder while enforcing [`DecodeLimits`].
+    pub fn decode_with_limits<D: Decoder>(
+        decoder: &mut D,
+        limits: &DecodeLimits,
+    ) -> Result<Self, Error> {
+        let clients_len = decoder.read_var::<u32>()? as usize;
+        if clients_len > limits.max_clients || clients_len > limits.max_decoded_elements {
+            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+        }
+        let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
+        clients.try_reserve(clients_len.min(1024))?;
+
+        let mut blocks = BlockSet { clients };
+        let mut total_blocks = 0usize;
+        for _ in 0..clients_len {
+            let blocks_len = decoder.read_var::<u32>()? as usize;
+            total_blocks = total_blocks
+                .checked_add(blocks_len)
+                .filter(|&n| n <= limits.max_blocks && n <= limits.max_decoded_elements)
+                .ok_or(Error::Malformed(MalformedKind::LimitExceeded))?;
+
+            let client = decoder.read_client()?;
+            let mut clock: u32 = decoder.read_var()?;
+            if blocks_len == 0 {
+                continue;
+            }
+            let already_seen = blocks.clients.contains_key(&client);
+            let mut client_blocks = VecDeque::new();
+            client_blocks.try_reserve(blocks_len.min(1024))?;
+
+            for _ in 0..blocks_len {
+                let id = ID::new(client, clock);
+                if let Some(block) = Self::decode_block(id, decoder, limits)? {
+                    if already_seen {
+                        return Err(Error::Malformed(MalformedKind::DuplicateClient));
+                    }
+                    clock = clock
+                        .checked_add(block.len())
+                        .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
+                    client_blocks.push_back(block);
+                }
+            }
+            if !client_blocks.is_empty() {
+                blocks.clients.insert(client, client_blocks);
+            }
+        }
+        let delete_set = IdSet::decode_with_limits(decoder, limits)?;
+        Ok(Update { blocks, delete_set })
+    }
+
+    /// Decodes a lib0 v1 [`Update`] while enforcing [`DecodeLimits`], including optional
+    /// strict rejection of trailing unconsumed bytes.
+    pub fn decode_v1_with_limits(data: &[u8], limits: &DecodeLimits) -> Result<Self, Error> {
+        let mut decoder = DecoderV1::from(data);
+        let update = Self::decode_with_limits(&mut decoder, limits)?;
+        if limits.reject_trailing_bytes && decoder.has_trailing_bytes() {
+            return Err(Error::Malformed(MalformedKind::TrailingBytes));
+        }
+        Ok(update)
+    }
+
+    /// Decodes a lib0 v2 [`Update`] while enforcing [`DecodeLimits`], including the V2 RLE
+    /// decoded-element budget and optional strict rejection of trailing unconsumed bytes.
+    pub fn decode_v2_with_limits(data: &[u8], limits: &DecodeLimits) -> Result<Self, Error> {
+        let mut decoder = DecoderV2::with_element_limit(Cursor::new(data), limits.max_decoded_elements)?;
+        let update = Self::decode_with_limits(&mut decoder, limits)?;
+        if limits.reject_trailing_bytes && decoder.has_trailing_bytes() {
+            return Err(Error::Malformed(MalformedKind::TrailingBytes));
+        }
+        Ok(update)
+    }
+
+    /// Computes a lightweight [`UpdateSummary`] without allocating a [`Doc`].
+    pub fn summary(&self) -> UpdateSummary {
+        let mut client_ranges: BTreeMap<ClientID, (u32, u32)> = BTreeMap::new();
+        let mut block_count = 0usize;
+        let mut item_count = 0usize;
+        let mut max_nesting_depth = 0usize;
+        let mut parent_by_id: HashMap<ID, ID> = HashMap::new();
+
+        for (&client, blocks) in self.blocks.clients.iter() {
+            for block in blocks.iter() {
+                block_count += 1;
+                if !block.is_skip() {
+                    let start = block.clock_start();
+                    let end = start.saturating_add(block.len());
+                    client_ranges
+                        .entry(client)
+                        .and_modify(|(min_c, max_c)| {
+                            if start < *min_c {
+                                *min_c = start;
+                            }
+                            if end > *max_c {
+                                *max_c = end;
+                            }
+                        })
+                        .or_insert((start, end));
+                }
+                if let WireBlock::Item(item) = block {
+                    item_count += 1;
+                    let any_depth = item.content.any_nesting_depth();
+                    if any_depth > max_nesting_depth {
+                        max_nesting_depth = any_depth;
+                    }
+                    if let WireParent::ID(parent_id) = item.parent {
+                        parent_by_id.insert(item.id, parent_id);
+                    }
+                }
+            }
+        }
+
+        // Iteratively compute maximum parent-ID chain depth with memoization and cycle protection.
+        let mut depth_memo: HashMap<ID, usize> = HashMap::with_capacity(parent_by_id.len());
+        let mut path: Vec<ID> = Vec::new();
+        for &start_id in parent_by_id.keys() {
+            if depth_memo.contains_key(&start_id) {
+                continue;
+            }
+            path.clear();
+            let mut curr = start_id;
+            let base_depth;
+            loop {
+                if let Some(&cached) = depth_memo.get(&curr) {
+                    base_depth = cached;
+                    break;
+                }
+                if path.contains(&curr) {
+                    // Cycle in adversarial wire input: break safely without looping forever.
+                    base_depth = 0;
+                    break;
+                }
+                path.push(curr);
+                match parent_by_id.get(&curr) {
+                    Some(&parent_id) => curr = parent_id,
+                    None => {
+                        base_depth = 0;
+                        break;
+                    }
+                }
+            }
+            for (i, &node) in path.iter().rev().enumerate() {
+                let d = base_depth + i + 1;
+                depth_memo.insert(node, d);
+                if d > max_nesting_depth {
+                    max_nesting_depth = d;
+                }
+            }
+        }
+
+        let delete_range_count = self.delete_set.iter().map(|(_, r)| r.len()).sum();
+
+        UpdateSummary {
+            client_ranges,
+            block_count,
+            item_count,
+            has_delete_set: !self.delete_set.is_empty(),
+            delete_range_count,
+            max_nesting_depth,
+        }
+    }
+
     /// Check if current update is empty.
     pub fn is_empty(&self) -> bool {
         self.blocks.is_empty() && self.delete_set.is_empty()
@@ -191,8 +883,8 @@ impl Update {
     pub fn extends(&self, state_vector: &StateVector) -> bool {
         for (client_id, blocks) in self.blocks.clients.iter() {
             let clock = state_vector.get(client_id);
-            let mut iter = blocks.iter();
-            while let Some(block) = iter.next() {
+            let iter = blocks.iter();
+            for block in iter {
                 let range = block.range();
                 if range.clock <= clock && range.clock + range.len > clock {
                     // this block overlaps or extends current state. It must NOT be Skip
@@ -212,33 +904,36 @@ impl Update {
         let mut sv = StateVector::default();
         for (&client, blocks) in self.blocks.clients.iter() {
             let mut last_clock = 0;
-            if !blocks.is_empty() && blocks[0].id().clock == 0 {
-                // we expect clocks to start from 0, otherwise blocks for this client are not
-                // continuous
+            if !blocks.is_empty() {
                 for block in blocks.iter() {
-                    if let Block::Skip(_) = block {
-                        // if we met skip, we stop counting: blocks are not continuous any more
+                    if block.is_skip() {
                         break;
+                    } else {
+                        let range = block.range();
+                        if range.clock == last_clock {
+                            last_clock = range.clock + range.len;
+                        } else {
+                            break;
+                        }
                     }
-                    last_clock = block.id().clock + block.len();
                 }
-            }
-            if last_clock != 0 {
-                sv.set_max(client, last_clock);
+                if last_clock != 0 {
+                    sv.set_max(client, last_clock);
+                }
             }
         }
         sv
     }
 
-    /// Returns a state vector representing a lower bound of items inserted by this update,
-    /// grouped by their respective clients.
+    /// Returns a state vector representing a lower bound of client clocks included by blocks
+    /// stored in current update.
     pub fn state_vector_lower(&self) -> StateVector {
         let mut sv = StateVector::default();
         for (&client, blocks) in self.blocks.clients.iter() {
             for block in blocks.iter() {
                 if !block.is_skip() {
-                    let id = block.id();
-                    sv.set_max(client, id.clock);
+                    let clock = block.id().clock;
+                    sv.set_max(client, clock);
                     break;
                 }
             }
@@ -246,7 +941,7 @@ impl Update {
         sv
     }
 
-    /// Returns an insertion set associated with current update.
+    /// Returns an [IdSet] representing all blocks inserted by this update.
     /// It contains ids of all blocks inserted by this update.
     /// If `include_deleted` flag is set, result will include GC'ed blocks and ones that were
     /// inserted but softly deleted.
@@ -255,10 +950,10 @@ impl Update {
         for blocks in self.blocks.clients.values() {
             for block in blocks.iter() {
                 match block {
-                    Block::Item(item) if include_deleted || !item.is_deleted() => {
+                    WireBlock::Item(item) if include_deleted || !item.is_deleted() => {
                         insertions.insert(item.id, item.len);
                     }
-                    Block::GC(range) if include_deleted => {
+                    WireBlock::GC(range) if include_deleted => {
                         insertions.insert(range.id(), range.len);
                     }
                     _ => {}
@@ -284,6 +979,7 @@ impl Update {
     /// pending update object is returned which contains blocks that couldn't be integrated, most
     /// likely because there were missing blocks that are used as a dependencies of other blocks
     /// contained in this update.
+    #[allow(clippy::type_complexity)]
     pub(crate) fn integrate(
         &mut self,
         txn: &mut TransactionMut,
@@ -294,7 +990,7 @@ impl Update {
         } else {
             let mut picker = BlockPicker::new(&mut self.blocks);
             let mut next = picker.next();
-            while let Some(mut stack_head) = next {
+            while let Some(stack_head) = next {
                 if !stack_head.is_skip() {
                     let id = stack_head.id();
                     let len = stack_head.len();
@@ -311,14 +1007,15 @@ impl Update {
                         continue;
                     }
 
-                    if let Some(missing) =
-                        Self::missing_dependency(&mut stack_head, &mut txn.store)?
-                    {
+                    if let Some(missing) = Self::missing_dependency(&stack_head, &txn.store) {
                         next =
                             picker.switch(stack_head, &missing, |c| txn.store.blocks.get_clock(c));
                         continue;
                     } else {
-                        // Block has no missing dependencies, therefore we can integrate it right away.
+                        // Block has no missing dependencies, therefore we can materialize and
+                        // integrate it right away.
+                        let mut live_block = stack_head.into_live_block();
+                        Self::resolve_links(&mut live_block, &mut txn.store)?;
                         let local_clock = txn.store.blocks.get_clock(&id.client);
                         if id.clock > local_clock {
                             // Block was sent out of order (previous blocks from the same client are
@@ -337,7 +1034,7 @@ impl Update {
                             next = picker.next();
                             continue;
                         }
-                        txn.integrate(stack_head, 0);
+                        txn.integrate(live_block, 0);
                         integrated_clients.insert(id.client);
                     }
                 }
@@ -355,64 +1052,49 @@ impl Update {
         Ok((remaining_blocks, remaining_ds, integrated_clients))
     }
 
-    fn missing_dependency(
-        block: &mut Block,
-        store: &mut Store,
-    ) -> Result<Option<ClientID>, UpdateError> {
-        if let Block::Item(item) = block {
+    fn missing_dependency(block: &WireBlock, store: &Store) -> Option<ClientID> {
+        if let WireBlock::Item(item) = block {
             if let Some(origin_left) = &item.origin {
                 if store.blocks.is_missing(origin_left) {
-                    return Ok(Some(origin_left.client));
+                    return Some(origin_left.client);
                 }
             }
 
             if let Some(origin_right) = &item.right_origin {
                 if store.blocks.is_missing(origin_right) {
-                    return Ok(Some(origin_right.client));
+                    return Some(origin_right.client);
                 }
             }
 
-            match &item.parent {
-                TypePtr::Branch(parent) => {
-                    if let Some(block) = &parent.item {
-                        let parent_id = block.id();
-                        if store.blocks.is_missing(parent_id) {
-                            return Ok(Some(parent_id.client));
-                        }
-                    }
+            if let WireParent::ID(parent_id) = &item.parent {
+                if store.blocks.is_missing(parent_id) {
+                    return Some(parent_id.client);
                 }
-                TypePtr::ID(parent_id) => {
-                    if store.blocks.is_missing(parent_id) {
-                        return Ok(Some(parent_id.client));
-                    }
-                }
-                _ => {}
             }
 
             #[cfg(feature = "weak")]
-            match &item.content {
-                ItemContent::Type(branch) => {
-                    if let crate::types::TypeRef::WeakLink(source) = &branch.type_ref {
-                        let start = source.quote_start.id();
-                        let end = source.quote_end.id();
-                        if let Some(start) = start {
-                            if store.blocks.is_missing(start) {
-                                return Ok(Some(start.client));
-                            }
-                        }
-                        if start != end {
-                            if let Some(end) = &source.quote_end.id() {
-                                if store.blocks.is_missing(end) {
-                                    return Ok(Some(end.client));
-                                }
-                            }
+            if let WireContent::Type(crate::types::TypeRef::WeakLink(source)) = &item.content {
+                let start = source.quote_start.id();
+                let end = source.quote_end.id();
+                if let Some(start) = start {
+                    if store.blocks.is_missing(start) {
+                        return Some(start.client);
+                    }
+                }
+                if start != end {
+                    if let Some(end) = &source.quote_end.id() {
+                        if store.blocks.is_missing(end) {
+                            return Some(end.client);
                         }
                     }
                 }
-                _ => { /* do nothing */ }
             }
+        }
+        None
+    }
 
-            // We have all missing ids, now find the items
+    fn resolve_links(block: &mut Block, store: &mut Store) -> Result<(), UpdateError> {
+        if let Block::Item(item) = block {
             if let Some(origin) = item.origin.as_ref() {
                 item.left = store
                     .blocks
@@ -443,17 +1125,8 @@ impl Update {
                 item.left = None;
                 item.right = None;
                 item.parent = TypePtr::Unknown;
-                return Ok(None);
+                return Ok(());
             }
-
-            // We have all missing ids, now find the items
-
-            // In the original Y.js algorithm we decoded items as we go and attached them to client
-            // block list. During that process if we had right origin but no left, we made a lookup for
-            // right origin's parent and attach it as a parent of current block.
-            //
-            // Here since we decode all blocks first, then apply them, we might not find them in
-            // the block store during decoding. Therefore, we retroactively reattach it here.
 
             item.parent = match &item.parent {
                 TypePtr::Branch(branch_ptr) => TypePtr::Branch(*branch_ptr),
@@ -482,7 +1155,7 @@ impl Update {
                             ItemContent::Deleted(_) => TypePtr::Unknown,
                             other => {
                                 return Err(UpdateError::InvalidParent(
-                                    id.clone(),
+                                    *id,
                                     other.get_ref_number(),
                                 ))
                             }
@@ -493,10 +1166,14 @@ impl Update {
                 }
             };
         }
-        Ok(None)
+        Ok(())
     }
 
-    fn decode_block<D: Decoder>(id: ID, decoder: &mut D) -> Result<Option<Block>, Error> {
+    fn decode_block<D: Decoder>(
+        id: ID,
+        decoder: &mut D,
+        limits: &DecodeLimits,
+    ) -> Result<Option<WireBlock>, Error> {
         let info = decoder.read_info()?;
         match info {
             BLOCK_SKIP_REF_NUMBER => {
@@ -504,7 +1181,7 @@ impl Update {
                 if len == 0 {
                     Err(Error::Malformed(MalformedKind::EmptyBlock))
                 } else {
-                    Ok(Some(Block::Skip(BlockRange::new(id, len))))
+                    Ok(Some(WireBlock::Skip(BlockRange::new(id, len))))
                 }
             }
             BLOCK_GC_REF_NUMBER => {
@@ -512,7 +1189,7 @@ impl Update {
                 if len == 0 {
                     Err(Error::Malformed(MalformedKind::EmptyBlock))
                 } else {
-                    Ok(Some(Block::GC(BlockRange::new(id, len))))
+                    Ok(Some(WireBlock::GC(BlockRange::new(id, len))))
                 }
             }
             info => {
@@ -529,33 +1206,32 @@ impl Update {
                 };
                 let parent = if cant_copy_parent_info {
                     if decoder.read_parent_info()? {
-                        TypePtr::Named(decoder.read_string()?.into())
+                        let name = decoder.read_string()?;
+                        if name.len() > limits.max_string_bytes {
+                            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                        }
+                        WireParent::Named(name.into())
                     } else {
-                        TypePtr::ID(decoder.read_left_id()?)
+                        WireParent::ID(decoder.read_left_id()?)
                     }
                 } else {
-                    TypePtr::Unknown
+                    WireParent::Unknown
                 };
                 let parent_sub: Option<Arc<str>> =
                     if cant_copy_parent_info && (info & HAS_PARENT_SUB != 0) {
-                        Some(decoder.read_string()?.into())
+                        let sub = decoder.read_string()?;
+                        if sub.len() > limits.max_string_bytes {
+                            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                        }
+                        Some(sub.into())
                     } else {
                         None
                     };
-                let content = ItemContent::decode(decoder, info)?;
-                let item = Item::new(
-                    id,
-                    None,
-                    origin,
-                    None,
-                    right_origin,
-                    parent,
-                    parent_sub,
-                    content,
-                );
+                let content = WireContent::decode_with_limits(decoder, info, limits)?;
+                let item = WireItem::new(id, origin, right_origin, parent, parent_sub, content);
                 match item {
                     None => Ok(None),
-                    Some(item) => Ok(Some(Block::from(item))),
+                    Some(item) => Ok(Some(WireBlock::from(item))),
                 }
             }
         }
@@ -597,11 +1273,10 @@ impl Update {
             encoder.write_var(blocks.len());
             encoder.write_client(client);
 
-            let mut block = blocks[0];
+            let block = blocks[0];
             encoder.write_var(block.id().clock + offset);
             block.encode_with_offset(encoder, *offset);
-            for i in 1..blocks.len() {
-                block = blocks[i];
+            for block in &blocks[1..] {
                 block.encode_with_offset(encoder, 0);
             }
         }
@@ -631,29 +1306,24 @@ impl Update {
             })
             .collect();
 
-        let mut curr_write: Option<Block> = None;
+        let mut curr_write: Option<WireBlock> = None;
 
-        // Note: We need to ensure that all lazyStructDecoders are fully consumed
-        // Note: Should merge document updates whenever possible - even from different updates
-        // Note: Should handle that some operations cannot be applied yet ()
         loop {
             {
                 lazy_struct_decoders
                     .retain(|lazy_struct_decoder| lazy_struct_decoder.current().is_some());
-                // sort
                 lazy_struct_decoders
                     .make_contiguous()
                     .sort_by(|dec1, dec2| {
-                        // Write higher clients first ⇒ sort by clientID & clock and remove decoders without content
                         let left = dec1.current().unwrap();
                         let right = dec2.current().unwrap();
                         let lid = left.id();
                         let rid = right.id();
-                        fn block_type_rank(b: &Block) -> u8 {
+                        fn block_type_rank(b: &WireBlock) -> u8 {
                             match b {
-                                Block::Item(_) => 0,
-                                Block::GC(_) => 1,
-                                Block::Skip(_) => 2,
+                                WireBlock::Item(_) => 0,
+                                WireBlock::GC(_) => 1,
+                                WireBlock::Skip(_) => 2,
                             }
                         }
                         match lid.client.cmp(&rid.client) {
@@ -677,14 +1347,10 @@ impl Update {
                 Some(block) => block,
                 None => continue,
             };
-            // write from currDecoder until the next operation is from another client or if filler-struct
-            // then we need to reorder the decoders and find the next operation to write
             let first_client = curr_block.id().client;
             if let Some(curr_write_block) = curr_write.as_mut() {
                 let mut iterated = false;
 
-                // iterate until we find something that we haven't written already
-                // remember: first the high client-ids are written
                 let curr_write_last = curr_write_block.id().clock + curr_write_block.len();
                 while match curr_decoder.current() {
                     Some(block) => {
@@ -702,10 +1368,7 @@ impl Update {
                     None => continue,
                 };
                 let cid = curr_block.id();
-                if cid.client != first_client || // check whether there is another decoder that has has updates from `firstClient`
-                    (iterated && cid.clock > curr_write_last)
-                // the above while loop was used and we are potentially missing updates
-                {
+                if cid.client != first_client || (iterated && cid.clock > curr_write_last) {
                     continue;
                 }
 
@@ -717,7 +1380,7 @@ impl Update {
                     curr_decoder.move_next();
                 } else if curr_write_last < curr_block.id().clock {
                     let skip = match curr_write.unwrap_or_else(|| unreachable!()) {
-                        Block::Skip(mut skip) => {
+                        WireBlock::Skip(mut skip) => {
                             // Extend existing skip only up to the start of curr_block (do not swallow curr_block).
                             skip.len = curr_block.id().clock - skip.clock;
                             skip
@@ -728,15 +1391,13 @@ impl Update {
                             BlockRange::new(ID::new(first_client, curr_write_last), diff)
                         }
                     };
-                    curr_write = Some(Block::Skip(skip));
+                    curr_write = Some(WireBlock::Skip(skip));
                 } else {
-                    // curr_write_last >= curr_block.id().clock
                     let diff = curr_write_last.saturating_sub(curr_block.id().clock);
 
                     let mut block_slice = None;
                     if diff > 0 {
-                        if let Block::Skip(skip) = curr_write_block {
-                            // Prefer to slice Skip because the other struct may contain more information.
+                        if let WireBlock::Skip(skip) = curr_write_block {
                             if diff >= skip.len {
                                 curr_write = curr_decoder.take();
                                 curr_decoder.move_next();
@@ -807,55 +1468,15 @@ impl Encode for Update {
 
 impl Decode for Update {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
-        // read blocks
-        let clients_len: u32 = decoder.read_var()?;
-        let mut clients = HashMap::with_hasher(BuildHasherDefault::default());
-        clients.try_reserve((clients_len as usize).min(1024))?;
-
-        let mut blocks = BlockSet { clients };
-        for _ in 0..clients_len {
-            let blocks_len = decoder.read_var::<u32>()? as usize;
-
-            let client = decoder.read_client()?;
-            let mut clock: u32 = decoder.read_var()?;
-            if blocks_len == 0 {
-                continue;
-            }
-            let already_seen = blocks.clients.contains_key(&client);
-            let mut client_blocks = VecDeque::new();
-            if !already_seen {
-                // Attempt to pre-allocate memory for the blocks. If the capacity overflows and
-                // allocation fails, return an error.
-                client_blocks.try_reserve(blocks_len.min(1024))?;
-            }
-
-            for _ in 0..blocks_len {
-                let id = ID::new(client, clock);
-                if let Some(block) = Self::decode_block(id, decoder)? {
-                    if already_seen {
-                        return Err(Error::Malformed(MalformedKind::DuplicateClient));
-                    }
-                    // due to bug in the past it was possible for empty blocks to be generated
-                    // even though they had no effect on the document store
-                    clock = clock
-                        .checked_add(block.len())
-                        .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
-                    client_blocks.push_back(block);
-                }
-            }
-            if !client_blocks.is_empty() {
-                blocks.clients.insert(client, client_blocks);
-            }
-        }
-        // read delete set
-        let delete_set = IdSet::decode(decoder)?;
-        Ok(Update { blocks, delete_set })
+        let mut limits = DecodeLimits::unlimited();
+        limits.max_depth = Any::DEFAULT_MAX_DEPTH;
+        Self::decode_with_limits(decoder, &limits)
     }
 }
 
 struct BlockPicker<'a> {
     store: &'a mut BlockSet,
-    stack: Vec<Block>,
+    stack: Vec<WireBlock>,
     /// Order in which clients in `store` should be accessed. Ordered by ClientID asc, works as stack.
     clients: SmallVec<[ClientID; 2]>,
     /// State vector for retrieving clock data about missing updates.
@@ -867,45 +1488,47 @@ struct BlockPicker<'a> {
 impl<'a> BlockPicker<'a> {
     fn new(store: &'a mut BlockSet) -> Self {
         let mut clients: SmallVec<[ClientID; 2]> = store.clients.keys().copied().collect();
-        clients.sort();
+        clients.sort_unstable();
         BlockPicker {
             store,
+            stack: Vec::new(),
             clients,
             missing: StateVector::default(),
-            stack: vec![],
             unapplicable: BlockSet::default(),
         }
     }
 
-    fn next(&mut self) -> Option<Block> {
+    fn next(&mut self) -> Option<WireBlock> {
         if let Some(block) = self.stack.pop() {
-            return Some(block);
-        }
-        // higher client ids first; an exhausted or removed client is dropped from the order
-        while let Some(client) = self.clients.last() {
-            if let Some(block) = self
-                .store
-                .clients
-                .get_mut(client)
-                .and_then(|b| b.pop_front())
-            {
-                return Some(block);
+            Some(block)
+        } else {
+            while let Some(client) = self.clients.last().copied() {
+                if let Some(blocks) = self.store.clients.get_mut(&client) {
+                    if let Some(block) = blocks.pop_front() {
+                        return Some(block);
+                    } else {
+                        self.store.clients.remove(&client);
+                        self.clients.pop();
+                    }
+                } else {
+                    self.clients.pop();
+                }
             }
-            self.clients.pop();
+            None
         }
-        None
     }
 
-    /// Switch iterator to blocks belonging to `missing` client.
-    fn switch(
+    fn switch<F>(
         &mut self,
-        stack_head: Block,
+        current: WireBlock,
         missing: &ClientID,
-        missing_clock: impl Fn(&ClientID) -> u32,
-    ) -> Option<Block> {
-        self.stack.push(stack_head);
-        let on_stack = self.stack.iter().any(|s| s.client() == missing);
-        let next = if on_stack {
+        missing_clock: F,
+    ) -> Option<WireBlock>
+    where
+        F: Fn(&ClientID) -> u32,
+    {
+        self.stack.push(current);
+        let next = if self.stack.iter().any(|b| b.client() == *missing) {
             None
         } else {
             self.store
@@ -921,7 +1544,7 @@ impl<'a> BlockPicker<'a> {
         for item in self.stack.drain(..).rev() {
             // Preserve any previously stashed unapplicable blocks for this client instead of
             // overwriting them (#780).
-            let client = *item.client();
+            let client = item.client();
             let mut rest = self.store.clients.remove(&client).unwrap_or_default();
             rest.push_front(item);
             match self.unapplicable.clients.entry(client) {
@@ -954,10 +1577,6 @@ impl<'a> BlockPicker<'a> {
     }
 }
 
-/// Similar to [Peekable], but can be used in situation when [Peekable::peek] is not allowed
-/// due to a lack of of `&mut self` reference. [Memo] can be proactively advanced using
-/// [Memo::advance] which works similar to [Peekable::peek], but later peeked element can still be
-/// accessed using [Memo::current] which doesn't require mutable reference.
 struct Memo<I: Iterator + ?Sized> {
     current: Option<I::Item>,
     iter: I,
@@ -1024,17 +1643,17 @@ impl std::fmt::Display for Update {
 }
 
 pub(crate) struct IntoBlocks {
-    current_client: std::vec::IntoIter<(ClientID, VecDeque<Block>)>,
-    current_block: Option<std::collections::vec_deque::IntoIter<Block>>,
+    current_client: std::vec::IntoIter<(ClientID, VecDeque<WireBlock>)>,
+    current_block: Option<std::collections::vec_deque::IntoIter<WireBlock>>,
     ignore_skip: bool,
 }
 
 impl IntoBlocks {
     fn new(update: BlockSet, ignore_skip: bool) -> Self {
-        let mut client_blocks: Vec<(ClientID, VecDeque<Block>)> =
+        let mut client_blocks: Vec<(ClientID, VecDeque<WireBlock>)> =
             update.clients.into_iter().collect();
         // sorting to return higher client ids first
-        client_blocks.sort_by(|a, b| b.0.cmp(&a.0));
+        client_blocks.sort_by_key(|b| std::cmp::Reverse(b.0));
         let mut current_client = client_blocks.into_iter();
 
         let current_block = current_client.next().map(|(_, v)| v.into_iter());
@@ -1047,13 +1666,13 @@ impl IntoBlocks {
 }
 
 impl Iterator for IntoBlocks {
-    type Item = Block;
+    type Item = WireBlock;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(blocks) = self.current_block.as_mut() {
             let block = blocks.next();
             match block {
-                Some(Block::Skip(_)) if self.ignore_skip => return self.next(),
+                Some(WireBlock::Skip(_)) if self.ignore_skip => return self.next(),
                 Some(block) => return Some(block),
                 None => {}
             }
@@ -1067,18 +1686,20 @@ impl Iterator for IntoBlocks {
         }
     }
 }
-
 #[cfg(test)]
 mod test {
     use std::collections::{HashMap, VecDeque};
     use std::iter::FromIterator;
     use std::sync::{Arc, Mutex};
 
-    use crate::block::{Block, BlockRange, ClientID, Item, ItemContent};
+    use crate::block::{BlockRange, ClientID};
     use crate::encoding::read::Cursor;
     use crate::transaction::TransactionMut;
-    use crate::types::{Delta, TypePtr};
-    use crate::update::{BlockSet, Update, BLOCK_GC_REF_NUMBER, BLOCK_SKIP_REF_NUMBER};
+    use crate::types::Delta;
+    use crate::update::{
+        BlockSet, Update, WireBlock, WireContent, WireItem, WireParent, BLOCK_GC_REF_NUMBER,
+        BLOCK_SKIP_REF_NUMBER,
+    };
     use crate::updates::decoder::{Decode, DecoderV1};
     use crate::updates::encoder::Encode;
     use crate::{
@@ -1110,21 +1731,16 @@ mod test {
 
         let id = ID::new(ClientID::new(2026372272), 0);
         let block = u.blocks.clients.get(&id.client).unwrap();
-        let mut expected: Vec<Block> = Vec::new();
-        expected.push(
-            Item::new(
-                id,
-                None,
-                None,
-                None,
-                None,
-                TypePtr::Named("".into()),
-                Some("keyB".into()),
-                ItemContent::Any(vec!["valueB".into()]),
-            )
-            .unwrap()
-            .into(),
-        );
+        let expected: Vec<WireBlock> = vec![WireItem::new(
+            id,
+            None,
+            None,
+            WireParent::Named("".into()),
+            Some("keyB".into()),
+            WireContent::Any(vec!["valueB".into()]),
+        )
+        .unwrap()
+        .into()];
         assert_eq!(block, &expected);
     }
 
@@ -1442,8 +2058,8 @@ mod test {
                 }
             }
             let txt = doc.get_or_insert_text("t");
-            let s = txt.get_string(&doc.transact());
-            s
+            
+            txt.get_string(&doc.transact())
         };
 
         // ground truth: full causal delivery order
@@ -1571,7 +2187,7 @@ mod test {
     fn update_state_vector_with_skips() {
         let mut update = Update::new();
         // skip followed by item => not included in state vector as it's not continuous from 0
-        update.blocks.add_block(Block::Skip(BlockRange::new(
+        update.blocks.add_block(WireBlock::Skip(BlockRange::new(
             ID::new(ClientID::new(1), 0),
             1,
         )));
@@ -1580,7 +2196,7 @@ mod test {
         update.blocks.add_block(test_item(ClientID::new(2), 1, 1));
         // item => skip => item : second item not included
         update.blocks.add_block(test_item(ClientID::new(3), 0, 1));
-        update.blocks.add_block(Block::Skip(BlockRange::new(
+        update.blocks.add_block(WireBlock::Skip(BlockRange::new(
             ID::new(ClientID::new(3), 1),
             1,
         )));
@@ -1601,7 +2217,7 @@ mod test {
         assert!(!u.extends(&StateVector::from_iter([(ClientID::new(1), 1)])));
 
         let mut u = Update::new();
-        u.blocks.add_block(Block::Skip(BlockRange::new(
+        u.blocks.add_block(WireBlock::Skip(BlockRange::new(
             ID::new(ClientID::new(1), 0),
             2,
         )));
@@ -1666,30 +2282,26 @@ mod test {
                 clients: HashMap::from_iter([(
                     ClientID::new(1),
                     VecDeque::from_iter([
-                        Block::Item(
-                            Item::new(
+                        WireBlock::Item(
+                            WireItem::new(
                                 ID::new(ClientID::new(1), 0),
                                 None,
                                 None,
+                                WireParent::Named("test".into()),
                                 None,
-                                None,
-                                TypePtr::Named("test".into()),
-                                None,
-                                ItemContent::String("hello".into()),
+                                WireContent::String("hello".into()),
                             )
                             .unwrap(),
                         ),
-                        Block::Skip(BlockRange::new(ID::new(ClientID::new(1), 5), 3)),
-                        Block::Item(
-                            Item::new(
+                        WireBlock::Skip(BlockRange::new(ID::new(ClientID::new(1), 5), 3)),
+                        WireBlock::Item(
+                            WireItem::new(
                                 ID::new(ClientID::new(1), 8),
-                                None,
                                 Some(ID::new(ClientID::new(1), 7)),
                                 None,
+                                WireParent::Unknown,
                                 None,
-                                TypePtr::Unknown,
-                                None,
-                                ItemContent::String("world".into()),
+                                WireContent::String("world".into()),
                             )
                             .unwrap(),
                         ),
@@ -1700,19 +2312,17 @@ mod test {
         }
     }
 
-    fn test_item(client_id: ClientID, clock: u32, len: u32) -> Block {
+    fn test_item(client_id: ClientID, clock: u32, len: u32) -> WireBlock {
         assert!(len > 0);
-        let any: Vec<_> = (0..len).into_iter().map(Any::from).collect();
-        Block::Item(
-            Item::new(
+        let any: Vec<_> = (0..len).map(Any::from).collect();
+        WireBlock::Item(
+            WireItem::new(
                 ID::new(client_id, clock),
                 None,
                 None,
+                WireParent::Named("test".into()),
                 None,
-                None,
-                TypePtr::Named("test".into()),
-                None,
-                ItemContent::Any(any),
+                WireContent::Any(any),
             )
             .unwrap(),
         )
@@ -1734,11 +2344,11 @@ mod test {
             let doc = Doc::new();
             let text = doc.get_or_insert_text("t");
             text.push(&mut doc.transact_mut(), TEXT);
-            let update = {
+            
+            {
                 let txn = doc.transact();
                 txn.encode_state_as_update_v1(&StateVector::default())
-            };
-            update
+            }
         }
 
         fn decode_and_apply(bytes: &[u8]) {

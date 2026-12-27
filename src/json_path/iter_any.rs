@@ -72,7 +72,7 @@ fn member_union_iter<'a>(
 ) -> Option<Box<dyn Iterator<Item = &'a Any> + 'a>> {
     match any {
         Any::Map(map) => {
-            let iter = members.into_iter().flat_map(move |key| map.get(*key));
+            let iter = members.iter().flat_map(move |key| map.get(*key));
             Some(Box::new(iter))
         }
         _ => None,
@@ -86,7 +86,7 @@ fn index_union_iter<'a>(
     match any {
         Any::Array(array) => {
             let iter = indices
-                .into_iter()
+                .iter()
                 .flat_map(move |i| resolve_index(array.len(), *i).and_then(|idx| array.get(idx)));
             Some(Box::new(iter))
         }
@@ -104,7 +104,7 @@ impl<'a> JsonPathIter<'a> {
     fn new(root: &'a Any, path: &'a [JsonPathToken<'a>]) -> Self {
         Self {
             root,
-            pattern: path.as_ref(),
+            pattern: path,
             frame: ExecutionFrame::new(root, 0, None),
         }
     }
@@ -197,14 +197,14 @@ impl<'a> Iterator for JsonPathIter<'a> {
                         early_return = true;
                     }
                     JsonPathToken::MemberUnion(members) => {
-                        if let Some(iter) = member_union_iter(frame.current, &members) {
+                        if let Some(iter) = member_union_iter(frame.current, members) {
                             frame.iter = Some(iter);
                             continue 'outer;
                         }
                         early_return = true;
                     }
                     JsonPathToken::IndexUnion(indices) => {
-                        if let Some(iter) = index_union_iter(frame.current, &indices) {
+                        if let Some(iter) = index_union_iter(frame.current, indices) {
                             frame.iter = Some(iter);
                             continue 'outer;
                         }

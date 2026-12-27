@@ -7,7 +7,6 @@ use crate::transaction::{Origin, TransactionMut};
 use crate::types::{RootRef, ToJson};
 use crate::updates::decoder::{Decode, Decoder};
 use crate::updates::encoder::{Encode, Encoder};
-use crate::utils::OptionExt;
 use crate::Any;
 use crate::{
     uuid_v4, uuid_v4_from, ArrayRef, BranchID, MapRef, Number, Out, ReadTxn, TextRef, Transact,
@@ -56,8 +55,12 @@ pub struct Doc {
     pub(crate) store: DocStore,
 }
 
+// SAFETY: When the `sync` feature is enabled, `Store` is guarded by `RwLock` and every
+// observer callback stored in `Store` / `Branch` requires `Send + Sync + 'static`.
 #[cfg(feature = "sync")]
 unsafe impl Send for Doc {}
+// SAFETY: See `Send` invariant above; all interior state is synchronized by `Store`'s `RwLock`
+// and `Observer`'s `Mutex`.
 #[cfg(feature = "sync")]
 unsafe impl Sync for Doc {}
 
@@ -135,6 +138,8 @@ impl Doc {
     #[doc(hidden)]
     pub unsafe fn from_raw(ptr: *const Doc) -> Doc {
         let ptr = ptr as *const StoreInner;
+        // SAFETY: Caller guarantees `ptr` originated from `Doc::into_raw` (which returns
+        // `Arc::into_raw` of `StoreInner`) and transfers ownership of that strong reference.
         let cell = unsafe { Arc::from_raw(ptr) };
         Doc {
             store: DocStore(cell),
@@ -306,7 +311,7 @@ impl Doc {
 
     define_doc_observer!(
         /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v1 encoding and can be decoded using [Update::decode_v1]
+        /// changes are encoded using lib0 v1 encoding and can be decoded using [crate::Update::decode_v1](crate::updates::decoder::Decode::decode_v1)
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
         observe_update_v1,
@@ -317,7 +322,7 @@ impl Doc {
 
     define_doc_observer!(
         /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v2 encoding and can be decoded using [Update::decode_v2]
+        /// changes are encoded using lib0 v2 encoding and can be decoded using [crate::Update::decode_v2](crate::updates::decoder::Decode::decode_v2)
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
         observe_update_v2,
@@ -429,7 +434,7 @@ impl Doc {
             }
         }
         // super.destroy(): cleanup the events
-        if let Some(mut events) = txn.store_mut().events.take() {
+        if let Some(events) = txn.store_mut().events.take() {
             events.destroy_events.trigger(|cb| cb(&txn, self));
         }
     }
@@ -451,7 +456,7 @@ impl Doc {
     }
 
     pub(crate) fn addr(&self) -> DocAddr {
-        DocAddr::new(&self)
+        DocAddr::new(self)
     }
 }
 
@@ -602,8 +607,10 @@ impl Encode for Options {
 
 impl Decode for Options {
     fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
-        let mut options = Options::default();
-        options.should_load = false; // for decoding shouldLoad is false by default
+        let mut options = Options {
+            should_load: false, // for decoding shouldLoad is false by default
+            ..Options::default()
+        };
         let guid = decoder.read_string()?;
         options.guid = guid.into();
 
@@ -626,7 +633,7 @@ impl Decode for Options {
     }
 }
 
-/// Determines how string length and offsets of [Text]/[XmlText] are being determined.
+/// Determines how string length and offsets of [crate::Text]/[crate::XmlTextRef] are being determined.
 #[repr(u8)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OffsetKind {
@@ -667,6 +674,7 @@ impl DocAddr {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default, clippy::explicit_counter_loop)]
 mod test {
     use crate::block::{Block, BlockRange, ClientID, ItemContent};
     use crate::encoding::read::MalformedKind;
@@ -683,7 +691,6 @@ mod test {
         WriteTxn, XmlElementPrelim, XmlFragment, XmlFragmentRef, XmlTextPrelim, XmlTextRef, ID,
     };
     use arc_swap::ArcSwapOption;
-    use assert_matches2::assert_matches;
     use std::collections::BTreeSet;
     use std::iter::FromIterator;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1046,7 +1053,7 @@ mod test {
 
     #[test]
     fn incremental_observe_update() {
-        const INPUT: &'static str = "hello";
+        const INPUT: &str = "hello";
 
         let d1 = Doc::with_client_id(1);
         let txt1 = d1.get_or_insert_text("text");
@@ -1055,9 +1062,9 @@ mod test {
         let a = acc.clone();
         d1.observe_update_v1("sub", move |_: &TransactionMut, e| {
             let u = Update::decode_v1(&e.update).unwrap();
-            for mut block in u.blocks.into_blocks(false) {
-                if let Block::Item(item) = block {
-                    if let ItemContent::String(s) = &item.content {
+            for block in u.blocks.into_blocks(false) {
+                if let crate::update::WireBlock::Item(item) = block {
+                    if let crate::update::WireContent::String(s) = &item.content {
                         // each character is appended in individual transaction 1-by-1,
                         // therefore each update should contain a single string with only
                         // one element
@@ -1196,7 +1203,7 @@ mod test {
         let mut options = Options::default();
         options.skip_gc = true;
 
-        let doc = Doc::with_options(options.clone().into());
+        let doc = Doc::with_options(options.clone());
         let txt = doc.get_or_insert_text("name");
 
         let mut txn = doc.transact_mut();
@@ -1636,7 +1643,7 @@ mod test {
         let subdocs = doc2.transact().get_map("mysubdocs").unwrap();
         {
             let mut txn = doc2.transact_mut();
-            let doc_ref = subdocs.get(&mut txn, "a").unwrap().cast::<Doc>().unwrap();
+            let doc_ref = subdocs.get(&txn, "a").unwrap().cast::<Doc>().unwrap();
             doc_ref.load(&mut txn);
         }
         let actual = event.swap(None);
@@ -2061,8 +2068,8 @@ mod test {
 
     #[test]
     fn encoding_buffer_overflow_errors() {
-        assert_matches!(
-            Update::decode_v1(&vec![
+        assert!(matches!(
+            Update::decode_v1(&[
                 0xe4, 0x9c, 0x10, 0x00, 0x05, 0xff, 0xff, 0x05, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
                 0x01, 0x00, 0x00, 0x00, 0xed, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0xfe, 0xb8, 0xc2,
                 0xe9, 0xad, 0x87, 0xd9, 0x12, 0x00, 0x00, 0x01, 0x01, 0xff, 0xed, 0xf6,
@@ -2070,40 +2077,40 @@ mod test {
             Err(crate::encoding::read::Error::Malformed(
                 MalformedKind::EmptyBlock
             ))
-        );
+        ));
 
-        assert_matches!(
-            Update::decode_v2(&vec![
+        assert!(matches!(
+            Update::decode_v2(&[
                 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00,
                 0x16, 0x02, 0x00, 0x00, 0x01, 0xfd, 0xff, 0xff, 0xff, 0xff, 0x7f, 0x00, 0x00,
             ]),
             Err(crate::encoding::read::Error::EndOfBuffer(_))
-        );
-        assert_matches!(
-            Update::decode_v2(&vec![
+        ));
+        assert!(matches!(
+            Update::decode_v2(&[
                 0xe4, 0x95, 0x00, 0x00, 0x01, 0x18, 0x00, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x01,
                 0x00, 0x00, 0xed, 0x01, 0xbe, 0x82, 0xe3, 0xc3, 0x1c, 0x01, 0x02, 0xe4, 0x95, 0x00,
                 0x00, 0x01, 0x18, 0x00, 0x00, 0x01, 0x18, 0x00, 0x00, 0x01, 0x00, 0x01, 0xed, 0x00,
             ]),
             Err(crate::encoding::read::Error::InvalidVarInt)
-        );
-        assert_matches!(
-            Update::decode_v2(&vec![
+        ));
+        assert!(matches!(
+            Update::decode_v2(&[
                 0x8f, 0x01, 0x80, 0x00, 0x00, 0x00, 0x01, 0xaa, 0x01, 0x00, 0x01, 0x02, 0x00, 0x00,
                 0x16, 0x02, 0x00, 0xe5, 0xc4, 0x43, 0x14, 0xe7, 0xa6, 0x8b, 0x93, 0xae, 0xb5, 0xfd,
                 0x5d, 0xe8, 0x26, 0x9a, 0x8a, 0x59, 0x00, 0x31, 0xd5, 0x0f, 0x12, 0x01, 0x30, 0x00,
                 0x00, 0x00,
             ]),
             Err(crate::encoding::read::Error::EndOfBuffer(_))
-        );
-        assert_matches!(
-            Update::decode_v2(&vec![
+        ));
+        assert!(matches!(
+            Update::decode_v2(&[
                 0x00, 0x01, 0x23, 0x00, 0x00, 0x00, 0x01, 0x02, 0x81, 0x00, 0x00, 0x10, 0x00, 0xc7,
                 0xdc, 0x00, 0xc4, 0x7a, 0x80, 0x00, 0x41, 0xab, 0xea, 0xd6, 0x00, 0x01, 0x00, 0x00,
                 0x01, 0x00, 0x00, 0x84, 0x00, 0x00, 0x10, 0xff, 0xc7, 0xdc, 0xff, 0x00, 0x00, 0x00,
             ]),
             Err(crate::encoding::read::Error::EndOfBuffer(_))
-        );
+        ));
     }
 
     #[test]
@@ -2212,7 +2219,7 @@ mod test {
             .as_ref();
         assert_eq!(block.len(), 3, "GCed blocks should be squashed");
         assert!(block.is_deleted(), "`abc` should be deleted");
-        assert_matches!(&block, &Block::GC(_));
+        assert!(matches!(block, Block::GC(_)));
     }
 
     #[test]
@@ -2222,7 +2229,7 @@ mod test {
             skip_gc: true,
             ..Default::default()
         });
-        let m0 = doc.get_or_insert_map("map");
+        let _m0 = doc.get_or_insert_map("map");
         let s1 = {
             let mut tx = doc.transact_mut();
             let t1 = init_test_data(&mut tx, ["c", "b", "a"]); // <1#1..3>
@@ -2237,7 +2244,7 @@ mod test {
             tx.snapshot()
         };
 
-        let s3 = {
+        let _s3 = {
             let mut tx = doc.transact_mut();
             let t3 = init_test_data(&mut tx, ["i", "h", "g"]); // <1#9..11>
             assert_eq!(t3.get_string(&tx), "ghi");
@@ -2319,7 +2326,7 @@ mod test {
     fn restore_from_snapshot(doc: &Doc, snapshot: &Snapshot) -> Result<Doc, Error> {
         let mut encoder = EncoderV1::new();
         doc.transact()
-            .encode_state_from_snapshot(&snapshot, &mut encoder)?;
+            .encode_state_from_snapshot(snapshot, &mut encoder)?;
         let doc = Doc::new();
         doc.transact_mut()
             .apply_update(Update::decode_v1(&encoder.to_vec()).unwrap())
@@ -2382,7 +2389,7 @@ mod test {
         let notify = Arc::new(AtomicU32::new(0));
         let doc = Doc::new();
         let notify_clone = notify.clone();
-        doc.observe_update_v2("sub", move |tx, e| {
+        doc.observe_update_v2("sub", move |tx, _e| {
             notify_clone.store(1, Ordering::SeqCst);
             tx.unobserve_update_v2("sub");
         })

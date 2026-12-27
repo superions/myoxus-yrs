@@ -72,10 +72,10 @@ pub trait Protocol {
         data: &[u8],
     ) -> Result<SmallVec<[Message; 1]>, Error> {
         let mut decoder = DecoderV1::new(Cursor::new(data));
-        let mut reader = MessageReader::new(&mut decoder);
+        let reader = MessageReader::new(&mut decoder);
         let mut responses = SmallVec::new();
         let mut count = 0usize;
-        while let Some(result) = reader.next() {
+        for result in reader {
             count += 1;
             if count > MAX_MESSAGES_PER_FRAME {
                 return Err(Error::DecodingError(read::Error::Malformed(
@@ -230,10 +230,10 @@ pub trait AsyncProtocol {
         data: &[u8],
     ) -> Result<SmallVec<[Message; 1]>, Error> {
         let mut decoder = DecoderV1::new(Cursor::new(data));
-        let mut reader = MessageReader::new(&mut decoder);
+        let reader = MessageReader::new(&mut decoder);
         let mut responses = SmallVec::new();
         let mut count = 0usize;
-        while let Some(result) = reader.next() {
+        for result in reader {
             count += 1;
             if count > MAX_MESSAGES_PER_FRAME {
                 return Err(Error::DecodingError(read::Error::Malformed(
@@ -393,7 +393,7 @@ impl Encode for Message {
                 encoder.write_var(MSG_AUTH);
                 if let Some(reason) = reason {
                     encoder.write_var(PERMISSION_DENIED);
-                    encoder.write_string(&reason);
+                    encoder.write_string(reason);
                 } else {
                     encoder.write_var(PERMISSION_GRANTED);
                 }
@@ -403,11 +403,11 @@ impl Encode for Message {
             }
             Message::Awareness(update) => {
                 encoder.write_var(MSG_AWARENESS);
-                encoder.write_buf(&update.encode_v1())
+                encoder.write_buf(update.encode_v1())
             }
             Message::Custom(tag, data) => {
                 encoder.write_var(*tag);
-                encoder.write_buf(&data);
+                encoder.write_buf(data);
             }
         }
     }
@@ -631,7 +631,7 @@ mod test {
         for msg in messages {
             let encoded = msg.encode_v1();
             let decoded = crate::sync::Message::decode_v1(&encoded)
-                .expect(&format!("failed to decode {:?}", msg));
+                .unwrap_or_else(|_| panic!("failed to decode {:?}", msg));
             assert_eq!(decoded, msg);
         }
     }

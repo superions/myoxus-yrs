@@ -1,3 +1,5 @@
+#![cfg_attr(not(feature = "weak"), allow(dead_code))]
+
 use crate::block::ItemPtr;
 use crate::slice::ItemSlice;
 use crate::{Assoc, Out, ReadTxn, StickyIndex};
@@ -43,6 +45,17 @@ impl BlockIter {
     #[inline]
     pub fn new(ptr: Option<ItemPtr>) -> Self {
         BlockIter(ptr)
+    }
+
+    /// Walks to the rightmost [`ItemPtr`] reachable via [`Iterator::next`].
+    /// Unlike [`DoubleEndedIterator::next_back`], which steps leftward from the starting item,
+    /// this traverses forward to the tail of the linked list.
+    pub(crate) fn last_right(self) -> Option<ItemPtr> {
+        let mut last = None;
+        for item in self {
+            last = Some(item);
+        }
+        last
     }
 }
 
@@ -301,6 +314,7 @@ where
 
 #[derive(Debug)]
 pub struct AsIter<'a, T, I> {
+    #[allow(dead_code)]
     txn: &'a T,
     iter: I,
 }
@@ -330,8 +344,8 @@ where
 #[cfg(test)]
 mod test {
     use crate::block::ClientID;
-    use crate::iter::{BlockIterator, BlockSliceIterator, IntoBlockIter, TxnIterator};
-    use crate::test_utils::exchange_updates;
+    use crate::iter::{BlockIterator, BlockSliceIterator, IntoBlockIter};
+    
     use crate::{Array, Assoc, Doc, StickyIndex, Transact, ID};
 
     #[test]
@@ -343,7 +357,7 @@ mod test {
         array.insert_range(&mut doc.transact_mut(), 0, [1]);
         array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
 
-        let txn = doc.transact();
+        let _txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::After);
         let res: Vec<_> = array
@@ -365,7 +379,7 @@ mod test {
         array.insert_range(&mut doc.transact_mut(), 0, [1]);
         array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
 
-        let txn = doc.transact();
+        let _txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::After);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::After);
         let res: Vec<_> = array
@@ -387,7 +401,7 @@ mod test {
         array.insert_range(&mut doc.transact_mut(), 0, [1]);
         array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
 
-        let txn = doc.transact();
+        let _txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 2), Assoc::After);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::After);
         let res: Vec<_> = array
@@ -409,7 +423,7 @@ mod test {
         array.insert_range(&mut doc.transact_mut(), 0, [1]);
         array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
 
-        let txn = doc.transact();
+        let _txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 5), Assoc::Before);
         let res: Vec<_> = array
@@ -431,7 +445,7 @@ mod test {
         array.insert_range(&mut doc.transact_mut(), 0, [1]);
         array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
 
-        let txn = doc.transact();
+        let _txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 4), Assoc::Before);
         let res: Vec<_> = array
@@ -522,7 +536,7 @@ mod test {
         array.insert_range(&mut doc.transact_mut(), 0, [1]);
         array.insert_range(&mut doc.transact_mut(), 4, [5, 6]);
 
-        let txn = doc.transact();
+        let _txn = doc.transact();
         let from = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::Before);
         let to = StickyIndex::from_id(ID::new(ClientID::new(1), 1), Assoc::After);
         let res: Vec<_> = array

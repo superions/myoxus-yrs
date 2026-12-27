@@ -17,10 +17,10 @@ where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
-    let mut i = updates.into_iter();
+    let i = updates.into_iter();
     let (lo, hi) = i.size_hint();
     let mut merge = Vec::with_capacity(hi.unwrap_or(lo));
-    while let Some(buf) = i.next() {
+    for buf in i {
         let parsed = Update::decode_v1(buf.as_ref())?;
         merge.push(parsed);
     }
@@ -37,10 +37,10 @@ where
     I: IntoIterator<Item = B>,
     B: AsRef<[u8]>,
 {
-    let mut i = updates.into_iter();
+    let i = updates.into_iter();
     let (lo, hi) = i.size_hint();
     let mut merge = Vec::with_capacity(hi.unwrap_or(lo));
-    while let Some(buf) = i.next() {
+    for buf in i {
         let update = Update::decode_v2(buf.as_ref())?;
         merge.push(update);
     }
@@ -130,7 +130,7 @@ mod test {
             7, 0, 1, 98, 0,
         ];
 
-        let actual = merge_updates_v1(&[a, b]).unwrap();
+        let actual = merge_updates_v1([a, b]).unwrap();
         assert_eq!(actual, expected);
     }
 

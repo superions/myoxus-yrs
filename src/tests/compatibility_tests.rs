@@ -120,8 +120,8 @@ fn text_insert_delete() {
         let u = Update::decode_v1(&e.update).unwrap();
         let update_blocks = Blocks::new(&u.blocks);
         for (actual, expected) in update_blocks.zip(expected_blocks.as_slice()) {
-            if let Block::Item(block) = actual {
-                assert_eq!(block, expected);
+            if let crate::update::WireBlock::Item(block) = actual {
+                assert_eq!(&block.clone().into_live_item(), expected);
             }
         }
         assert_eq!(u.delete_set, expected_ds);
@@ -379,9 +379,10 @@ fn utf32_lib0_v2_decoding() {
 /// if produced binary is equivalent to `payload`.
 fn roundtrip_v1(payload: &[u8], expected: &Vec<Block>) {
     let u = Update::decode_v1(payload).unwrap();
-    let expected: Vec<&Block> = expected.iter().collect();
-    let blocks: Vec<&Block> = Blocks::new(&u.blocks).collect();
-    assert_eq!(blocks, expected, "failed to decode V1");
+    let blocks: Vec<Block> = Blocks::new(&u.blocks)
+        .map(|b| b.clone().into_live_block())
+        .collect();
+    assert_eq!(&blocks, expected, "failed to decode V1");
 
     let store: Store = u.into();
     let serialized = store.encode_v1();
@@ -391,9 +392,10 @@ fn roundtrip_v1(payload: &[u8], expected: &Vec<Block>) {
 /// Same as [roundtrip_v2] but using lib0 v2 encoding.
 fn roundtrip_v2(payload: &[u8], expected: &Vec<Block>) {
     let u = Update::decode_v2(payload).unwrap();
-    let expected: Vec<&Block> = expected.iter().collect();
-    let blocks: Vec<&Block> = Blocks::new(&u.blocks).collect();
-    assert_eq!(blocks, expected, "failed to decode V2");
+    let blocks: Vec<Block> = Blocks::new(&u.blocks)
+        .map(|b| b.clone().into_live_block())
+        .collect();
+    assert_eq!(&blocks, expected, "failed to decode V2");
 
     let store: Store = u.into();
     let serialized = store.encode_v2();

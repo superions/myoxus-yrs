@@ -63,11 +63,11 @@ pub trait ReadTxn: Sized {
     /// # Differences between alternative methods
     ///
     /// - [Self::encode_state_as_update] encodes full document state including pending updates and
-    /// entire delete set.
+    ///   entire delete set.
     /// - [Self::encode_diff] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
+    ///   the given state vector, including entire delete set. Pending updates are not included.
     /// - [TransactionMut::encode_update] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
+    ///   of the current transaction.
     fn encode_diff<E: Encoder>(&self, state_vector: &StateVector, encoder: &mut E) {
         self.store().encode_diff(state_vector, encoder)
     }
@@ -78,11 +78,11 @@ pub trait ReadTxn: Sized {
     /// # Differences between alternative methods
     ///
     /// - [Self::encode_state_as_update_v1] encodes full document state including pending updates
-    /// and entire delete set.
+    ///   and entire delete set.
     /// - [Self::encode_diff_v1] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
+    ///   the given state vector, including entire delete set. Pending updates are not included.
     /// - [TransactionMut::encode_update_v1] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
+    ///   of the current transaction.
     fn encode_diff_v1(&self, state_vector: &StateVector) -> Vec<u8> {
         let mut encoder = EncoderV1::new();
         self.encode_diff(state_vector, &mut encoder);
@@ -95,11 +95,11 @@ pub trait ReadTxn: Sized {
     /// # Differences between alternative methods
     ///
     /// - [Self::encode_state_as_update_v2] encodes full document state including pending updates
-    /// and entire delete set.
+    ///   and entire delete set.
     /// - [Self::encode_diff_v2] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
+    ///   the given state vector, including entire delete set. Pending updates are not included.
     /// - [TransactionMut::encode_update_v2] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
+    ///   of the current transaction.
     fn encode_diff_v2(&self, state_vector: &StateVector) -> Vec<u8> {
         let mut encoder = EncoderV2::new();
         self.encode_diff(state_vector, &mut encoder);
@@ -113,11 +113,11 @@ pub trait ReadTxn: Sized {
     /// # Differences between alternative methods
     ///
     /// - [Self::encode_state_as_update] encodes full document state including pending updates and
-    /// entire delete set.
+    ///   entire delete set.
     /// - [Self::encode_diff] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
+    ///   the given state vector, including entire delete set. Pending updates are not included.
     /// - [TransactionMut::encode_update] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
+    ///   of the current transaction.
     fn encode_state_as_update<E: Encoder>(&self, sv: &StateVector, encoder: &mut E) {
         let store = self.store();
         store.write_blocks_from(sv, encoder);
@@ -132,11 +132,11 @@ pub trait ReadTxn: Sized {
     /// # Differences between alternative methods
     ///
     /// - [Self::encode_state_as_update_v1] encodes full document state including pending updates
-    /// and entire delete set.
+    ///   and entire delete set.
     /// - [Self::encode_diff_v1] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
+    ///   the given state vector, including entire delete set. Pending updates are not included.
     /// - [TransactionMut::encode_update_v1] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
+    ///   of the current transaction.
     fn encode_state_as_update_v1(&self, sv: &StateVector) -> Vec<u8> {
         let mut encoder = EncoderV1::new();
         self.encode_state_as_update(sv, &mut encoder);
@@ -151,11 +151,11 @@ pub trait ReadTxn: Sized {
     /// # Differences between alternative methods
     ///
     /// - [Self::encode_state_as_update_v2] encodes full document state including pending updates
-    /// and entire delete set.
+    ///   and entire delete set.
     /// - [Self::encode_diff_v2] encodes only the difference between the current state and
-    /// the given state vector, including entire delete set. Pending updates are not included.
+    ///   the given state vector, including entire delete set. Pending updates are not included.
     /// - [TransactionMut::encode_update_v2] encodes only inserts and deletes made within the scope
-    /// of the current transaction.
+    ///   of the current transaction.
     fn encode_state_as_update_v2(&self, sv: &StateVector) -> Vec<u8> {
         let mut encoder = EncoderV2::new();
         self.encode_state_as_update(sv, &mut encoder);
@@ -244,7 +244,7 @@ pub trait ReadTxn: Sized {
 
     fn get<S: AsRef<str>>(&self, name: S) -> Option<Out> {
         let value = self.store().types.get(name.as_ref())?;
-        let ptr = BranchPtr::from(&*value);
+        let ptr = BranchPtr::from(value);
         match &ptr.type_ref {
             TypeRef::Array => Some(Out::YArray(ArrayRef::from(ptr))),
             TypeRef::Map => Some(Out::YMap(MapRef::from(ptr))),
@@ -483,7 +483,7 @@ impl<'doc> ReadTxn for Transaction<'doc> {
 /// many updates as possible using the same transaction.
 ///
 /// In Yrs transactions are always auto-committing all of their changes when dropped. Rollbacks are
-/// not supported (if some operations needs to be undone, this can be achieved using [UndoManager])
+/// not supported (if some operations needs to be undone, this can be achieved using [crate::UndoManager])
 pub struct TransactionMut<'doc> {
     pub(crate) store: RwLockWriteGuard<'doc, Store>,
     /// State vector of a current transaction at the moment of its creation.
@@ -588,7 +588,7 @@ impl<'doc> TransactionMut<'doc> {
         })
     }
 
-    /// State vector of the transaction after [Transaction::commit] has been called.
+    /// State vector of the transaction after [TransactionMut::commit] has been called.
     pub fn after_state(&self) -> &StateVector {
         self.after_state.get_or_init(|| {
             let mut sv = self.store.blocks.get_state_vector();
@@ -964,11 +964,7 @@ impl<'doc> TransactionMut<'doc> {
             let store = self.store_mut();
             let left = pos.left;
             let right = pos.right;
-            let origin = if let Some(item) = pos.left.as_deref() {
-                Some(item.last_id())
-            } else {
-                None
-            };
+            let origin = pos.left.as_deref().map(|item| item.last_id());
             let client_id = store.client_id;
             let id = ID::new(client_id, store.get_local_state());
 
@@ -985,7 +981,7 @@ impl<'doc> TransactionMut<'doc> {
             left,
             origin,
             right,
-            right.map(|r| r.id().clone()),
+            right.map(|r| *r.id()),
             pos.parent.clone(),
             parent_sub,
             content,
@@ -993,7 +989,7 @@ impl<'doc> TransactionMut<'doc> {
         let block_ptr = self.integrate_item(block, 0);
 
         if let Some(remainder) = remainder {
-            remainder.integrate(self, inner_ref.unwrap().into())
+            remainder.integrate(self, inner_ref.unwrap())
         }
 
         block_ptr
@@ -1082,7 +1078,7 @@ impl<'doc> TransactionMut<'doc> {
 
             // We don't need to check for events.length
             // because we know it has at least one element
-            let events = Events::new(&mut unsorted);
+            let events = Events::new(&unsorted);
             let mut branch = branch;
             branch.trigger_deep(self, &events);
         }
@@ -1195,7 +1191,7 @@ impl<'doc> TransactionMut<'doc> {
                 txn.doc
                     .store()
                     .set_subdoc_data(client_id, self.doc.collection_id());
-                self.store.subdocs.insert(guid.clone(), subdoc.clone());
+                self.store.subdocs.insert(*guid, subdoc.clone());
             }
             for guid in subdocs.removed.keys() {
                 self.store.subdocs.remove(guid);
@@ -1204,7 +1200,7 @@ impl<'doc> TransactionMut<'doc> {
             let mut removed = if self.store.events.is_some() {
                 with_events(self, |txn, events| {
                     if events.subdocs_events.has_subscribers() {
-                        let e = SubdocsEvent::new(subdocs);
+                        let e = SubdocsEvent::new(*subdocs);
                         events.subdocs_events.trigger(|cb| cb(txn, &e));
                         e.removed
                     } else {
@@ -1243,7 +1239,7 @@ impl<'doc> TransactionMut<'doc> {
             .filter_map(|slice| {
                 let item = slice.as_item()?;
                 let parent = item.parent.as_branch()?;
-                if parent.has_formatting && !needs_cleanup.contains(&parent) {
+                if parent.has_formatting && !needs_cleanup.contains(parent) {
                     if let ItemContent::Format(_, _) = &item.content {
                         needs_cleanup.insert(*parent);
                     } else {
@@ -1279,7 +1275,7 @@ impl<'doc> TransactionMut<'doc> {
         while let Some(endp) = end {
             if !endp.is_deleted() {
                 match &endp.content {
-                    ItemContent::Format(key, value) if &**value == &Any::Null => {
+                    ItemContent::Format(key, value) if **value == Any::Null => {
                         current_attrs.remove(key);
                     }
                     ItemContent::Format(key, value) => {
@@ -1313,12 +1309,11 @@ impl<'doc> TransactionMut<'doc> {
                 break; // we hit non-deleted non-format item
             }
             if let ItemContent::Format(key, _) = &item.content {
-                if !item.is_deleted() {
-                    if !attrs.insert(key.clone()) {
+                if !item.is_deleted()
+                    && !attrs.insert(key.clone()) {
                         self.delete(item);
                         self.cleanups.insert(item.id, item.len);
                     }
-                }
             }
             itemo = item.left;
         }
@@ -1473,7 +1468,7 @@ impl<'doc> TransactionMut<'doc> {
 
     define_doc_observer!(
         /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v1 encoding and can be decoded using [Update::decode_v1]
+        /// changes are encoded using lib0 v1 encoding and can be decoded using [crate::updates::decoder::Decode::decode_v1]
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
         observe_update_v1, unobserve_update_v1,
@@ -1482,7 +1477,7 @@ impl<'doc> TransactionMut<'doc> {
 
     define_doc_observer!(
         /// Subscribe callback function for any changes performed within transaction scope. These
-        /// changes are encoded using lib0 v2 encoding and can be decoded using [Update::decode_v2]
+        /// changes are encoded using lib0 v2 encoding and can be decoded using [crate::updates::decoder::Decode::decode_v2]
         /// if necessary or passed to remote peers right away. This callback is triggered on
         /// function commit.
         observe_update_v2, unobserve_update_v2,
@@ -1562,7 +1557,7 @@ impl AsRef<[u8]> for Origin {
     }
 }
 
-impl<'a, T> From<Pin<&'a T>> for Origin {
+impl<T> From<Pin<&T>> for Origin {
     fn from(p: Pin<&T>) -> Self {
         let ptr = Pin::get_ref(p) as *const T as usize;
         Origin(SmallVec::from_const(ptr.to_be_bytes()))

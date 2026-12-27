@@ -33,33 +33,33 @@ pub trait Encoder: Write {
     /// Consume current encoder and return a binary with all data encoded so far.
     fn to_vec(self) -> Vec<u8>;
 
-    /// Reset the state of currently encoded [DeleteSet].
+    /// Reset the state of currently encoded [crate::IdSet].
     fn reset_ds_cur_val(&mut self);
 
-    /// Write a clock value of currently encoded [DeleteSet] client.
+    /// Write a clock value of currently encoded [crate::IdSet] client.
     fn write_ds_clock(&mut self, clock: u32);
 
-    /// Write a number of client entries used by currently encoded [DeleteSet].
+    /// Write a number of client entries used by currently encoded [crate::IdSet].
     fn write_ds_len(&mut self, len: u32);
 
-    /// Write unique identifier of a currently encoded [Block]'s left origin.
+    /// Write unique identifier of a currently encoded `Block`'s left origin.
     fn write_left_id(&mut self, id: &block::ID);
 
-    /// Write unique identifier of a currently encoded [Block]'s right origin.
+    /// Write unique identifier of a currently encoded `Block`'s right origin.
     fn write_right_id(&mut self, id: &block::ID);
 
     /// Write currently encoded client identifier.
     fn write_client(&mut self, client: ClientID);
 
-    /// Write currently encoded [Block]'s info flags. These contain information about which fields
+    /// Write currently encoded `Block`'s info flags. These contain information about which fields
     /// have been provided and which should be skipped during decoding process as well as a type of
     /// block currently encoded.
     fn write_info(&mut self, info: u8);
 
-    /// Write info flag about currently encoded [Block]'s parent. Is is another block or root type.
+    /// Write info flag about currently encoded `Block`'s parent. Is is another block or root type.
     fn write_parent_info(&mut self, is_y_key: bool);
 
-    /// Writes type ref data of currently encoded [Block]'s parent.
+    /// Writes type ref data of currently encoded `Block`'s parent.
     fn write_type_ref(&mut self, info: u8);
 
     /// Write length parameter.
@@ -79,6 +79,12 @@ pub trait Encoder: Write {
 
 pub struct EncoderV1 {
     buf: Vec<u8>,
+}
+
+impl Default for EncoderV1 {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl EncoderV1 {
@@ -149,7 +155,7 @@ impl Encoder for EncoderV1 {
 
     #[inline]
     fn write_parent_info(&mut self, is_y_key: bool) {
-        self.write_var(if is_y_key { 1 as u32 } else { 0 as u32 })
+        self.write_var(if is_y_key { 1_u32 } else { 0_u32 })
     }
 
     #[inline]
@@ -195,6 +201,12 @@ pub struct EncoderV2 {
     len_encoder: UIntOptRleEncoder,
 }
 
+impl Default for EncoderV2 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl EncoderV2 {
     pub fn new() -> Self {
         EncoderV2 {
@@ -234,15 +246,15 @@ impl Write for EncoderV2 {
 
 impl Encoder for EncoderV2 {
     fn to_vec(self) -> Vec<u8> {
-        let key_clock = self.key_clock_encoder.to_vec();
-        let client = self.client_encoder.to_vec();
-        let left_clock = self.left_clock_encoder.to_vec();
-        let right_clock = self.right_clock_encoder.to_vec();
-        let info = self.info_encoder.to_vec();
-        let string = self.string_encoder.to_vec();
-        let parent_info = self.parent_info_encoder.to_vec();
-        let type_ref = self.type_ref_encoder.to_vec();
-        let len = self.len_encoder.to_vec();
+        let key_clock = self.key_clock_encoder.into_vec();
+        let client = self.client_encoder.into_vec();
+        let left_clock = self.left_clock_encoder.into_vec();
+        let right_clock = self.right_clock_encoder.into_vec();
+        let info = self.info_encoder.into_vec();
+        let string = self.string_encoder.into_vec();
+        let parent_info = self.parent_info_encoder.into_vec();
+        let type_ref = self.type_ref_encoder.into_vec();
+        let len = self.len_encoder.into_vec();
         let rest = self.buf;
         let mut buf = Vec::new();
         buf.write_u8(0); // this is a feature flag that we might use in the future
@@ -329,7 +341,7 @@ impl Encoder for EncoderV2 {
         //TODO: this is wrong (key_table is never updated), but this behavior matches Yjs
         self.key_clock_encoder.write_u32(self.seqeuncer);
         self.seqeuncer += 1;
-        if self.key_table.get(key).is_none() {
+        if !self.key_table.contains_key(key) {
             self.string_encoder.write(key);
         }
     }
@@ -392,7 +404,7 @@ impl IntDiffOptRleEncoder {
         }
     }
 
-    fn to_vec(mut self) -> Vec<u8> {
+    fn into_vec(mut self) -> Vec<u8> {
         self.flush();
         self.buf
     }
@@ -429,7 +441,7 @@ impl UIntOptRleEncoder {
         }
     }
 
-    fn to_vec(mut self) -> Vec<u8> {
+    fn into_vec(mut self) -> Vec<u8> {
         self.flush();
         self.buf
     }
@@ -484,7 +496,7 @@ impl RleEncoder {
         }
     }
 
-    fn to_vec(self) -> Vec<u8> {
+    fn into_vec(self) -> Vec<u8> {
         self.buf
     }
 }
@@ -516,8 +528,8 @@ impl StringEncoder {
         self.len_encoder.write_u64(utf16_len as u64);
     }
 
-    fn to_vec(self) -> Vec<u8> {
-        let lengths = self.len_encoder.to_vec();
+    fn into_vec(self) -> Vec<u8> {
+        let lengths = self.len_encoder.into_vec();
         let mut buf = Vec::with_capacity(self.buf.len() + lengths.len());
         buf.write_string(&self.buf);
         buf.write_all(lengths.as_slice());

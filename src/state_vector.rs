@@ -1,6 +1,6 @@
 use crate::block::ClientID;
 use crate::encoding::read::{Error, MalformedKind};
-use crate::updates::decoder::{Decode, Decoder};
+use crate::updates::decoder::{Decode, DecodeLimits, Decoder, DecoderV1};
 use crate::updates::encoder::{Encode, Encoder};
 use crate::utils::client_hasher::ClientHasher;
 use crate::{IdSet, ID};
@@ -61,7 +61,7 @@ impl StateVector {
     pub fn inc_by(&mut self, client: ClientID, delta: u32) {
         if delta > 0 {
             let e = self.0.entry(client).or_default();
-            *e = *e + delta;
+            *e += delta;
         }
     }
 
@@ -114,9 +114,16 @@ impl FromIterator<(ClientID, u32)> for StateVector {
     }
 }
 
-impl Decode for StateVector {
-    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+impl StateVector {
+    /// Decodes a [`StateVector`] from any lib0 decoder while enforcing [`DecodeLimits`].
+    pub fn decode_with_limits<D: Decoder>(
+        decoder: &mut D,
+        limits: &DecodeLimits,
+    ) -> Result<Self, Error> {
         let len = decoder.read_var::<u32>()? as usize;
+        if len > limits.max_clients || len > limits.max_decoded_elements {
+            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+        }
         // Attempt to pre-allocate memory for the state vector. `len` is attacker-controlled
         // (a few bytes can declare a huge count), so a fallible reservation turns an
         // allocation bomb into a recoverable decode error instead of an abort. Mirrors the
@@ -134,6 +141,23 @@ impl Decode for StateVector {
         }
         Ok(StateVector(sv))
     }
+
+    /// Decodes a lib0 v1 [`StateVector`] while enforcing [`DecodeLimits`], including optional
+    /// strict rejection of trailing unconsumed bytes.
+    pub fn decode_v1_with_limits(data: &[u8], limits: &DecodeLimits) -> Result<Self, Error> {
+        let mut decoder = DecoderV1::from(data);
+        let sv = Self::decode_with_limits(&mut decoder, limits)?;
+        if limits.reject_trailing_bytes && decoder.has_trailing_bytes() {
+            return Err(Error::Malformed(MalformedKind::TrailingBytes));
+        }
+        Ok(sv)
+    }
+}
+
+impl Decode for StateVector {
+    fn decode<D: Decoder>(decoder: &mut D) -> Result<Self, Error> {
+        Self::decode_with_limits(decoder, &DecodeLimits::unlimited())
+    }
 }
 
 impl Encode for StateVector {
@@ -142,7 +166,7 @@ impl Encode for StateVector {
         // order) and omitting zero-clock entries so equal state vectors encode identically.
         let mut entries: Vec<(ClientID, u32)> = self
             .iter()
-            .filter(|(_, &clock)| clock > 0)
+            .filter(|(_, clock)| **clock > 0)
             .map(|(&client, &clock)| (client, clock))
             .collect();
         entries.sort_unstable_by(|(a, _), (b, _)| b.cmp(a));
@@ -170,7 +194,7 @@ impl PartialOrd for StateVector {
 
         for (other_client, other_clock) in other.iter() {
             let clock = self.get(other_client);
-            match clock.cmp(&other_clock) {
+            match clock.cmp(other_clock) {
                 Ordering::Less if result == Some(Ordering::Greater) => return None,
                 Ordering::Greater if result == Some(Ordering::Less) => return None,
                 Ordering::Equal => { /* unchanged */ }

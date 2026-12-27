@@ -1,4 +1,3 @@
-#![allow(unused_imports)]
 
 use serde::{Serialize, Serializer};
 use std::borrow::Borrow;
@@ -12,16 +11,18 @@ pub use map::MapRef;
 pub use text::Text;
 pub use text::TextRef;
 
-use crate::block::{ClientID, Item, ItemPtr, Prelim};
+#[cfg(feature = "weak")]
+use crate::block::ClientID;
+use crate::block::{Item, ItemPtr, Prelim};
 use crate::branch::{Branch, BranchPtr};
 use crate::encoding::read::Error;
 use crate::transaction::TransactionMut;
-use crate::types::array::{ArrayEvent, ArrayRef};
+use crate::types::array::ArrayEvent;
 use crate::types::map::MapEvent;
 use crate::types::text::TextEvent;
 #[cfg(feature = "weak")]
-use crate::types::weak::{LinkSource, WeakEvent, WeakRef};
-use crate::types::xml::{XmlElementRef, XmlEvent, XmlTextEvent, XmlTextRef};
+use crate::types::weak::{LinkSource, WeakEvent};
+use crate::types::xml::{XmlEvent, XmlTextEvent};
 use crate::updates::decoder::{Decode, Decoder};
 use crate::updates::encoder::{Encode, Encoder};
 use crate::*;
@@ -48,16 +49,16 @@ pub const TYPE_REFS_XML_ELEMENT: u8 = 3;
 /// Type ref identifier for a [XmlFragmentRef] type. Used for compatibility.
 pub const TYPE_REFS_XML_FRAGMENT: u8 = 4;
 
-/// Type ref identifier for a [XmlHookRef] type. Used for compatibility.
+/// Type ref identifier for a [crate::types::xml::XmlHookRef] type. Used for compatibility.
 pub const TYPE_REFS_XML_HOOK: u8 = 5;
 
 /// Type ref identifier for a [XmlTextRef] type.
 pub const TYPE_REFS_XML_TEXT: u8 = 6;
 
-/// Type ref identifier for a [WeakRef] type.
+/// Type ref identifier for a `WeakRef` type.
 pub const TYPE_REFS_WEAK: u8 = 7;
 
-/// Type ref identifier for a [DocRef] type.
+/// Type ref identifier for a [crate::Doc] type.
 pub const TYPE_REFS_DOC: u8 = 9;
 
 /// Placeholder type ref identifier for non-specialized AbstractType. Used only for root-level types
@@ -136,7 +137,7 @@ impl TypeRef {
                 encoder.write_var(id.client.get());
                 encoder.write_var(id.clock);
             }
-            IndexScope::Relative(id) => {
+            IndexScope::Relative(_id) => {
                 // for single element id is the same as start so we can infer it
             }
             IndexScope::Nested(id) => {
@@ -227,16 +228,22 @@ impl std::fmt::Display for TypeRef {
 }
 
 /// Marks is weak ref is quotation spanning over multiple elements.
+#[cfg(feature = "weak")]
 const WEAK_REF_FLAGS_QUOTE: u8 = 0b0000_0001;
 /// Marks is start boundary of weak ref is [Assoc::After].
+#[cfg(feature = "weak")]
 const WEAK_REF_FLAGS_START_ASSOC: u8 = 0b0000_0010;
 /// Marks is end boundary of weak ref is [Assoc::After].
+#[cfg(feature = "weak")]
 const WEAK_REF_FLAGS_END_ASSOC: u8 = 0b0000_0100;
 /// Marks if start boundary of weak ref is unbounded.
+#[cfg(feature = "weak")]
 const WEAK_REF_FLAGS_START_UNBOUNDED: u8 = 0b0000_1000;
 /// Marks if end boundary of weak ref is unbounded.
+#[cfg(feature = "weak")]
 const WEAK_REF_FLAGS_END_UNBOUNDED: u8 = 0b0001_0000;
 /// Marks if weak ref references a root type. Only needed for both sides unbounded elements.
+#[cfg(feature = "weak")]
 const WEAK_REF_FLAGS_PARENT_ROOT: u8 = 0b0010_0000;
 
 impl Encode for TypeRef {
@@ -247,7 +254,7 @@ impl Encode for TypeRef {
             TypeRef::Text => encoder.write_type_ref(TYPE_REFS_TEXT),
             TypeRef::XmlElement(name) => {
                 encoder.write_type_ref(TYPE_REFS_XML_ELEMENT);
-                encoder.write_key(&name);
+                encoder.write_key(name);
             }
             TypeRef::XmlFragment => encoder.write_type_ref(TYPE_REFS_XML_FRAGMENT),
             TypeRef::XmlHook => encoder.write_type_ref(TYPE_REFS_XML_HOOK),
@@ -291,8 +298,8 @@ pub trait Observable: AsRef<Branch> {
     /// A callback is triggered whenever a transaction gets committed. This function does not
     /// trigger if changes have been observed by nested shared collections.
     ///
-    /// All array-like event changes can be tracked by using [Event::delta] method.
-    /// All map-like event changes can be tracked by using [Event::keys] method.
+    /// All array-like event changes can be tracked by using `Event` delta method.
+    /// All map-like event changes can be tracked by using `Event` keys method.
     /// All text-like event changes can be tracked by using [TextEvent::delta] method.
     ///
     /// The callback is registered under `key` and can be removed via [Observable::unobserve].
@@ -347,7 +354,7 @@ pub trait GetString {
 /// Some types like [XmlTextRef] and [XmlElementRef] are not bound to be used as root-level types
 /// since they have limited capabilities (i.e. cannot propagate XML node name).
 ///
-/// Other types like [WeakRef] are not supposed to be used at root-level since they refer to
+/// Other types like `WeakRef` are not supposed to be used at root-level since they refer to
 /// elements created prior to them, while root-level types are virtually immortal and technically
 /// exist for the whole lifespan of their document.
 pub trait RootRef: SharedRef {
@@ -436,7 +443,7 @@ impl std::fmt::Display for Branch {
                 if let Some((k, v)) = iter.next() {
                     write!(f, "'{}': {}", k, v)?;
                 }
-                while let Some((k, v)) = iter.next() {
+                for (k, v) in iter {
                     write!(f, ", '{}': {}", k, v)?;
                 }
                 write!(f, ")")
@@ -466,7 +473,7 @@ impl std::fmt::Display for Branch {
                     if let Some((k, v)) = iter.next() {
                         write!(f, "'{}': {}", k, v)?;
                     }
-                    while let Some((k, v)) = iter.next() {
+                    for (k, v) in iter {
                         write!(f, ", '{}': {}", k, v)?;
                     }
                     write!(f, "}}")?;
@@ -479,7 +486,7 @@ impl std::fmt::Display for Branch {
                 if let Some((k, v)) = iter.next() {
                     write!(f, "'{}': {}", k, v)?;
                 }
-                while let Some((k, v)) = iter.next() {
+                for (k, v) in iter {
                     write!(f, ", '{}': {}", k, v)?;
                 }
                 write!(f, ")")
@@ -513,7 +520,7 @@ impl std::fmt::Display for Branch {
                     if let Some((k, v)) = iter.next() {
                         write!(f, "'{}': {}", k, v)?;
                     }
-                    while let Some((k, v)) = iter.next() {
+                    for (k, v) in iter {
                         write!(f, ", '{}': {}", k, v)?;
                     }
                     write!(f, "}}")?;
@@ -527,6 +534,7 @@ impl std::fmt::Display for Branch {
 #[derive(Debug)]
 pub(crate) struct Entries<'a, B, T> {
     iter: std::collections::hash_map::Iter<'a, Arc<str>, ItemPtr>,
+    #[allow(dead_code)]
     txn: B,
     _marker: PhantomData<T>,
 }
@@ -540,7 +548,7 @@ where
         Entries {
             iter: source.iter(),
             txn,
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
 }
@@ -616,7 +624,7 @@ impl std::fmt::Display for TypePtr {
 }
 
 /// A path describing nesting structure between shared collections containing each other. It's a
-/// collection of segments which refer to either index (in case of [Array] or [XmlElement]) or
+/// collection of segments which refer to either index (in case of [Array] or [crate::XmlElementRef]) or
 /// string key (in case of [Map]) where successor shared collection can be found within subsequent
 /// parent types.
 pub type Path = VecDeque<PathSegment>;
@@ -628,7 +636,7 @@ pub enum PathSegment {
     Key(Arc<str>),
 
     /// Index segments are used to inform how to access child shared collections within an [Array]
-    /// or [XmlElement] types.
+    /// or [crate::XmlElementRef] types.
     Index(u32),
 }
 
@@ -638,7 +646,7 @@ impl Serialize for PathSegment {
         S: Serializer,
     {
         match self {
-            PathSegment::Key(key) => serializer.serialize_str(&*key),
+            PathSegment::Key(key) => serializer.serialize_str(key),
             PathSegment::Index(i) => serializer.serialize_u32(*i),
         }
     }
@@ -665,11 +673,11 @@ impl<D> ChangeSet<D> {
 pub enum Change {
     /// Determines a change that resulted in adding a consecutive number of new elements:
     /// - For [Array] it's a range of inserted elements.
-    /// - For [XmlElement] it's a range of inserted child XML nodes.
+    /// - For [crate::XmlElementRef] it's a range of inserted child XML nodes.
     Added(Vec<Out>),
 
     /// Determines a change that resulted in removing a consecutive range of existing elements,
-    /// either XML child nodes for [XmlElement] or various elements stored in an [Array].
+    /// either XML child nodes for [crate::XmlElementRef] or various elements stored in an [Array].
     Removed(u32),
 
     /// Determines a number of consecutive unchanged elements. Used to recognize non-edited spaces
@@ -718,7 +726,7 @@ impl std::fmt::Debug for EntryChange {
     }
 }
 
-/// A single change done over a text-like types: [Text] or [XmlText].
+/// A single change done over a text-like types: [Text] or [crate::XmlTextRef].
 #[derive(Debug, Clone, PartialEq)]
 pub enum Delta<T = Out> {
     /// Determines a change that resulted in insertion of a piece of text, which optionally could
@@ -765,7 +773,7 @@ impl Delta<In> {
     }
 }
 
-/// An alias for map of attributes used as formatting parameters by [Text] and [XmlText] types.
+/// An alias for map of attributes used as formatting parameters by [Text] and [crate::XmlTextRef] types.
 pub type Attrs = HashMap<Arc<str>, Any>;
 
 pub(crate) fn event_keys(
@@ -774,46 +782,44 @@ pub(crate) fn event_keys(
     keys_changed: &HashSet<Option<Arc<str>>>,
 ) -> HashMap<Arc<str>, EntryChange> {
     let mut keys = HashMap::new();
-    for opt in keys_changed.iter() {
-        if let Some(key) = opt {
-            let block = target.map.get(key.as_ref()).cloned();
-            if let Some(item) = block.as_deref() {
-                if txn.has_added(&item.id) {
-                    let mut prev = item.left;
-                    while let Some(p) = prev.as_deref() {
-                        if !txn.has_added(&p.id) {
-                            break;
-                        }
-                        prev = p.left;
+    for key in keys_changed.iter().flatten() {
+        let block = target.map.get(key.as_ref()).cloned();
+        if let Some(item) = block.as_deref() {
+            if txn.has_added(&item.id) {
+                let mut prev = item.left;
+                while let Some(p) = prev.as_deref() {
+                    if !txn.has_added(&p.id) {
+                        break;
                     }
-
-                    if txn.has_deleted(&item.id) {
-                        if let Some(prev) = prev.as_deref() {
-                            if txn.has_deleted(&prev.id) {
-                                let old_value = prev.content.get_last().unwrap_or_default();
-                                keys.insert(key.clone(), EntryChange::Removed(old_value));
-                            }
-                        }
-                    } else {
-                        let new_value = item.content.get_last().unwrap();
-                        if let Some(prev) = prev.as_deref() {
-                            if txn.has_deleted(&prev.id) {
-                                let old_value = prev.content.get_last().unwrap_or_default();
-                                keys.insert(
-                                    key.clone(),
-                                    EntryChange::Updated(old_value, new_value),
-                                );
-
-                                continue;
-                            }
-                        }
-
-                        keys.insert(key.clone(), EntryChange::Inserted(new_value));
-                    }
-                } else if txn.has_deleted(&item.id) {
-                    let old_value = item.content.get_last().unwrap_or_default();
-                    keys.insert(key.clone(), EntryChange::Removed(old_value));
+                    prev = p.left;
                 }
+
+                if txn.has_deleted(&item.id) {
+                    if let Some(prev) = prev.as_deref() {
+                        if txn.has_deleted(&prev.id) {
+                            let old_value = prev.content.get_last().unwrap_or_default();
+                            keys.insert(key.clone(), EntryChange::Removed(old_value));
+                        }
+                    }
+                } else {
+                    let new_value = item.content.get_last().unwrap();
+                    if let Some(prev) = prev.as_deref() {
+                        if txn.has_deleted(&prev.id) {
+                            let old_value = prev.content.get_last().unwrap_or_default();
+                            keys.insert(
+                                key.clone(),
+                                EntryChange::Updated(old_value, new_value),
+                            );
+
+                            continue;
+                        }
+                    }
+
+                    keys.insert(key.clone(), EntryChange::Inserted(new_value));
+                }
+            } else if txn.has_deleted(&item.id) {
+                let old_value = item.content.get_last().unwrap_or_default();
+                keys.insert(key.clone(), EntryChange::Removed(old_value));
             }
         }
     }
@@ -828,8 +834,7 @@ pub(crate) fn event_change_set(txn: &TransactionMut, start: Option<ItemPtr>) -> 
     let mut last_op = None;
 
     let mut current = start;
-    loop {
-        if let Some(item) = current {
+    while let Some(item) = current {
             if item.is_deleted() {
                 if txn.has_deleted(&item.id) && !txn.has_added(&item.id) {
                     let removed = match last_op.take() {
@@ -868,15 +873,7 @@ pub(crate) fn event_change_set(txn: &TransactionMut, start: Option<ItemPtr>) -> 
                     last_op = Some(Change::Retain(retain + item.len()));
                 }
             }
-        } else {
-            break;
-        }
-
-        current = if let Some(i) = current.as_deref() {
-            i.right
-        } else {
-            None
-        };
+        current = item.right;
     }
 
     match last_op.take() {
@@ -890,8 +887,8 @@ pub(crate) fn event_change_set(txn: &TransactionMut, start: Option<ItemPtr>) -> 
 pub struct Events<'a>(Vec<&'a Event>);
 
 impl<'a> Events<'a> {
-    pub(crate) fn new(events: &Vec<&'a Event>) -> Self {
-        let mut events = events.clone();
+    pub(crate) fn new(events: &[&'a Event]) -> Self {
+        let mut events = events.to_vec();
         events.sort_by(|&a, &b| {
             let path1 = a.path();
             let path2 = b.path();

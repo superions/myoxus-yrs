@@ -268,12 +268,11 @@ impl<T: Merge> IdRanges<T> {
                 self.0.remove(splice_end);
             }
         }
-        if lo > 0 && lo < self.0.len() {
-            if self.0[lo - 1].0.end >= self.0[lo].0.start && self.0[lo - 1].1 == self.0[lo].1 {
+        if lo > 0 && lo < self.0.len()
+            && self.0[lo - 1].0.end >= self.0[lo].0.start && self.0[lo - 1].1 == self.0[lo].1 {
                 self.0[lo - 1].0.end = self.0[lo - 1].0.end.max(self.0[lo].0.end);
                 self.0.remove(lo);
             }
-        }
     }
 
     /// Remove all clock positions in `range` from this set. Existing entries
@@ -428,7 +427,7 @@ impl<T: Merge> IdRanges<T> {
         let other = other.0.as_slice();
         let mut i = 0usize;
 
-        for (ref range, ref value) in self.0.iter() {
+        for (range, value) in self.0.iter() {
             let mut start = range.start;
             let end = range.end;
 
@@ -476,14 +475,14 @@ impl<T: Merge> IdRanges<T> {
         let other = other.0.as_slice();
         let mut i = 0usize;
 
-        for (ref range, ref value) in self.0.iter() {
+        for (range, value) in self.0.iter() {
             while i < other.len() && other[i].0.end <= range.start {
                 i += 1;
             }
 
             let mut j = i;
             while j < other.len() {
-                let (ref other_range, ref other_value) = other[j];
+                let (other_range, other_value) = &other[j];
                 if other_range.start >= range.end {
                     break;
                 }
@@ -545,6 +544,7 @@ impl<T: Merge> IdRanges<T> {
 
     /// Direct mutable access to the inner SmallVec (crate-internal).
     #[inline]
+    #[allow(dead_code)]
     pub(crate) fn inner_mut(&mut self) -> &mut SmallVec<[(Range<u32>, T); 1]> {
         &mut self.0
     }
@@ -878,6 +878,7 @@ impl<T: Merge + std::fmt::Debug> std::fmt::Debug for IdMapInner<T> {
 }
 
 #[cfg(test)]
+#[allow(clippy::single_range_in_vec_init, clippy::field_reassign_with_default)]
 mod test {
     use super::*;
 
@@ -1419,7 +1420,7 @@ mod test {
         exchange_updates(&[&d1, &d2]);
 
         let txn = d1.transact();
-        let mut map = IdSet::from_iter([
+        let map = IdSet::from_iter([
             (ClientID::new(1), vec![2..5, 8..20]), // client=1: two partial ranges into the 10-char block
             (ClientID::new(2), vec![3..6]), // client=2: one partial range into the 8-char block
         ]);

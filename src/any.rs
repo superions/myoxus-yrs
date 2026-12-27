@@ -49,6 +49,16 @@ impl Any {
         decoder: &mut R,
         max_depth: usize,
     ) -> Result<Self, Error> {
+        let mut limits = crate::updates::decoder::DecodeLimits::unlimited();
+        limits.max_depth = max_depth;
+        Self::decode_with_limits(decoder, &limits)
+    }
+
+    /// Decodes an [`Any`] value iteratively while enforcing [`crate::DecodeLimits`].
+    pub fn decode_with_limits<R: Read>(
+        decoder: &mut R,
+        limits: &crate::updates::decoder::DecodeLimits,
+    ) -> Result<Self, Error> {
         const MAX_PREALLOC: usize = 1024;
 
         enum DecodeFrame {
@@ -64,6 +74,7 @@ impl Any {
         }
 
         let mut stack: Vec<DecodeFrame> = Vec::new();
+        let mut total_entries = 0usize;
 
         loop {
             if let Some(DecodeFrame::Map {
@@ -73,7 +84,11 @@ impl Any {
             }) = stack.last_mut()
             {
                 if *remaining > 0 && current_key.is_none() {
-                    *current_key = Some(decoder.read_string()?.to_owned());
+                    let key = decoder.read_string()?;
+                    if key.len() > limits.max_string_bytes {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                    *current_key = Some(key.to_owned());
                 }
             }
 
@@ -96,13 +111,23 @@ impl Any {
                 // CASE 120: boolean (true)
                 120 => Some(Any::Bool(true)),
                 // CASE 119: string
-                119 => Some(Any::String(Arc::from(decoder.read_string()?))),
+                119 => {
+                    let s = decoder.read_string()?;
+                    if s.len() > limits.max_string_bytes {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                    Some(Any::String(Arc::from(s)))
+                }
                 // CASE 118: Map<string,Any>
                 118 => {
-                    if stack.len() >= max_depth {
+                    if stack.len() >= limits.max_depth {
                         return Err(Error::Malformed(MalformedKind::MaxDepthExceeded));
                     }
                     let len: usize = decoder.read_var()?;
+                    total_entries = total_entries
+                        .checked_add(len)
+                        .filter(|&t| t <= limits.max_any_entries)
+                        .ok_or(Error::Malformed(MalformedKind::LimitExceeded))?;
                     if len == 0 {
                         Some(Any::Map(Arc::new(HashMap::new())))
                     } else {
@@ -118,10 +143,14 @@ impl Any {
                 }
                 // CASE 117: Array<Any>
                 117 => {
-                    if stack.len() >= max_depth {
+                    if stack.len() >= limits.max_depth {
                         return Err(Error::Malformed(MalformedKind::MaxDepthExceeded));
                     }
                     let len: usize = decoder.read_var()?;
+                    total_entries = total_entries
+                        .checked_add(len)
+                        .filter(|&t| t <= limits.max_any_entries)
+                        .ok_or(Error::Malformed(MalformedKind::LimitExceeded))?;
                     if len == 0 {
                         Some(Any::Array(Arc::from(Vec::new())))
                     } else {
@@ -135,7 +164,13 @@ impl Any {
                     }
                 }
                 // CASE 116: buffer
-                116 => Some(Any::Buffer(Arc::from(decoder.read_buf()?))),
+                116 => {
+                    let buf = decoder.read_buf()?;
+                    if buf.len() > limits.max_binary_bytes {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                    Some(Any::Buffer(Arc::from(buf)))
+                }
                 _ => return Err(Error::UnexpectedValue),
             };
 
@@ -234,7 +269,7 @@ impl Any {
                     Any::Number(num) => match *num {
                         Number::Int(n) => {
                             // ensure max compatibility with yjs lib0 number encoding
-                            if n >= -0x7FFFFFFF && n <= 0x7FFFFFFF {
+                            if (-0x7FFFFFFF..=0x7FFFFFFF).contains(&n) {
                                 // TYPE 125: INTEGER
                                 encoder.write_u8(125);
                                 encoder.write_var(n)
@@ -283,7 +318,7 @@ impl Any {
                         // Object field order has no protocol meaning. Stable encoding is
                         // required when full document updates are used as revision hashes.
                         let mut entries: Vec<_> = map.iter().collect();
-                        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                        entries.sort_unstable_by_key(|(left, _)| *left);
                         for (key, value) in entries.into_iter().rev() {
                             stack.push(EncodeStep::Value(value));
                             stack.push(EncodeStep::MapKey(key.as_str()));
@@ -345,7 +380,7 @@ impl Any {
                         buf.push('{');
                         stack.push(JsonStep::Raw("}"));
                         let mut entries: Vec<_> = map.iter().collect();
-                        entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+                        entries.sort_unstable_by_key(|(left, _)| *left);
                         for (i, (k, v)) in entries.into_iter().enumerate().rev() {
                             stack.push(JsonStep::Value(v));
                             stack.push(JsonStep::Raw(":"));
@@ -379,6 +414,90 @@ impl Any {
 }
 
 impl Any {
+    /// Computes the maximum container nesting depth of this [`Any`] value iteratively.
+    /// Primitives have depth `0`, a flat array/map has depth `1`, etc.
+    pub(crate) fn nesting_depth(&self) -> usize {
+        let mut max_depth = 0usize;
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            match node {
+                Any::Array(arr) => {
+                    let d = depth + 1;
+                    if d > max_depth {
+                        max_depth = d;
+                    }
+                    for item in arr.iter() {
+                        if matches!(item, Any::Array(_) | Any::Map(_)) {
+                            stack.push((item, d));
+                        }
+                    }
+                }
+                Any::Map(map) => {
+                    let d = depth + 1;
+                    if d > max_depth {
+                        max_depth = d;
+                    }
+                    for item in map.values() {
+                        if matches!(item, Any::Array(_) | Any::Map(_)) {
+                            stack.push((item, d));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        max_depth
+    }
+
+    pub(crate) fn check_limits(
+        &self,
+        limits: &crate::updates::decoder::DecodeLimits,
+    ) -> Result<(), Error> {
+        let mut total_entries = 0usize;
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            match node {
+                Any::String(s)
+                    if s.len() > limits.max_string_bytes => {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                Any::Buffer(b)
+                    if b.len() > limits.max_binary_bytes => {
+                        return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                    }
+                Any::Array(arr) => {
+                    if depth >= limits.max_depth {
+                        return Err(Error::Malformed(MalformedKind::MaxDepthExceeded));
+                    }
+                    total_entries = total_entries
+                        .checked_add(arr.len())
+                        .filter(|&t| t <= limits.max_any_entries)
+                        .ok_or(Error::Malformed(MalformedKind::LimitExceeded))?;
+                    for item in arr.iter() {
+                        stack.push((item, depth + 1));
+                    }
+                }
+                Any::Map(map) => {
+                    if depth >= limits.max_depth {
+                        return Err(Error::Malformed(MalformedKind::MaxDepthExceeded));
+                    }
+                    total_entries = total_entries
+                        .checked_add(map.len())
+                        .filter(|&t| t <= limits.max_any_entries)
+                        .ok_or(Error::Malformed(MalformedKind::LimitExceeded))?;
+                    for (k, v) in map.iter() {
+                        if k.len() > limits.max_string_bytes {
+                            return Err(Error::Malformed(MalformedKind::LimitExceeded));
+                        }
+                        stack.push((v, depth + 1));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Drops a deeply nested [`Any`] tree iteratively using a heap worklist instead of call-stack
     /// recursion. Useful if callers programmatically construct trees deeper than
     /// [`Any::DEFAULT_MAX_DEPTH`].
@@ -447,7 +566,7 @@ impl std::fmt::Display for Any {
                         f.write_str("{")?;
                         stack.push(DisplayStep::Raw("}"));
                         let mut sorted: Vec<_> = entries.iter().collect();
-                        sorted.sort_unstable_by(|(l, _), (r, _)| l.cmp(r));
+                        sorted.sort_unstable_by_key(|(l, _)| *l);
                         for (i, (key, val)) in sorted.into_iter().enumerate().rev() {
                             stack.push(DisplayStep::Value(val));
                             stack.push(DisplayStep::MapKey(key.as_str()));
@@ -483,8 +602,7 @@ impl Number {
 
     pub fn try_i64(value: f64) -> Self {
         if value.trunc() == value
-            && value >= Self::F64_MIN_SAFE_INTEGER
-            && value <= Self::F64_MAX_SAFE_INTEGER
+            && (Self::F64_MIN_SAFE_INTEGER..=Self::F64_MAX_SAFE_INTEGER).contains(&value)
         {
             Number::Int(value as i64)
         } else {
@@ -697,7 +815,7 @@ impl From<Arc<[Any]>> for AnyIntoIter {
 
 impl From<Arc<HashMap<String, Any>>> for AnyIntoIter {
     fn from(value: Arc<HashMap<String, Any>>) -> Self {
-        Self::Map((&*value).clone().into_iter())
+        Self::Map((*value).clone().into_iter())
     }
 }
 
@@ -749,7 +867,7 @@ macro_rules! impl_from_int {
             fn from(value: $t) -> Self {
                 let value = value as i64;
                 // Retain the pre-0.28 BigInt representation outside JS safe integers.
-                if value < Number::I64_MIN_SAFE_INTEGER || value > Number::I64_MAX_SAFE_INTEGER {
+                if !(Number::I64_MIN_SAFE_INTEGER..=Number::I64_MAX_SAFE_INTEGER).contains(&value) {
                     Any::BigInt(value)
                 } else {
                     Any::Number(Number::Int(value))

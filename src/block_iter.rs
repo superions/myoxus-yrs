@@ -15,6 +15,7 @@ pub(crate) struct BlockIter {
     reached_end: bool,
 }
 
+#[allow(dead_code)]
 impl BlockIter {
     pub fn new(branch: BranchPtr) -> Self {
         let next_item = branch.start;
@@ -196,7 +197,7 @@ impl BlockIter {
                 i = block;
                 if !i.is_deleted() && i.is_countable() && !self.reached_end && len > 0 {
                     if self.rel > 0 {
-                        let mut id = i.id.clone();
+                        let mut id = i.id;
                         id.clock += self.rel;
                         let store = txn.store_mut();
                         item = store
@@ -207,7 +208,7 @@ impl BlockIter {
                         self.rel = 0;
                     }
                     if len < i.content_len(encoding) {
-                        let mut id = i.id.clone();
+                        let mut id = i.id;
                         id.clock += len;
                         let store = txn.store_mut();
                         store
@@ -302,7 +303,7 @@ impl BlockIter {
     fn split_rel(&mut self, txn: &mut TransactionMut) {
         if self.rel > 0 {
             if let Some(ptr) = self.next_item {
-                let mut item_id = ptr.id().clone();
+                let mut item_id = *ptr.id();
                 item_id.clock += self.rel;
                 let store = txn.store_mut();
                 self.next_item = store
@@ -317,7 +318,7 @@ impl BlockIter {
     pub(crate) fn read_value<T: ReadTxn>(&mut self, txn: &T) -> Option<Out> {
         let mut buf = [Out::default()];
         if self.slice(txn, &mut buf) != 0 {
-            Some(std::mem::replace(&mut buf[0], Out::default()))
+            Some(std::mem::take(&mut buf[0]))
         } else {
             None
         }
@@ -357,7 +358,7 @@ impl BlockIter {
         let block_ptr = txn.integrate_item(block, 0);
 
         if let Some(remainder) = remainder {
-            remainder.integrate(txn, inner_ref.unwrap().into())
+            remainder.integrate(txn, inner_ref.unwrap())
         }
 
         if let Some(item) = right.as_deref() {
@@ -370,7 +371,7 @@ impl BlockIter {
         block_ptr
     }
 
-    pub fn values<'a, 'txn, T: ReadTxn>(
+    pub fn values<'a, 'txn>(
         &'a mut self,
         txn: &'txn mut TransactionMut<'txn>,
     ) -> Values<'a, 'txn> {
@@ -378,11 +379,13 @@ impl BlockIter {
     }
 }
 
+#[allow(dead_code)]
 pub struct Values<'a, 'txn> {
     iter: &'a mut BlockIter,
     txn: &'txn mut TransactionMut<'txn>,
 }
 
+#[allow(dead_code)]
 impl<'a, 'txn> Values<'a, 'txn> {
     fn new(iter: &'a mut BlockIter, txn: &'txn mut TransactionMut<'txn>) -> Self {
         Values { iter, txn }
@@ -398,7 +401,7 @@ impl<'a, 'txn> Iterator for Values<'a, 'txn> {
         } else {
             let mut buf = [Out::default()];
             if self.iter.slice(self.txn, &mut buf) != 0 {
-                Some(std::mem::replace(&mut buf[0], Out::default()))
+                Some(std::mem::take(&mut buf[0]))
             } else {
                 None
             }

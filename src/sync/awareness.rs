@@ -38,6 +38,7 @@ pub struct Awareness {
     doc: Doc,
     states: DashMap<ClientID, ClientState>,
     clock: Arc<dyn Clock>,
+    max_clients: Option<usize>,
     on_update: Observer<AwarenessUpdateFn>,
     on_change: Observer<AwarenessUpdateFn>,
 }
@@ -62,9 +63,67 @@ impl Awareness {
             doc,
             states: DashMap::new(),
             clock: Arc::new(clock),
+            max_clients: None,
             on_update: Observer::new(),
             on_change: Observer::new(),
         }
+    }
+
+    /// Configures an upper bound on the number of tracked client entries in this [`Awareness`]
+    /// instance. The local client is always permitted; remote updates for unknown clients are
+    /// ignored once the cap is reached until existing entries are evicted (see
+    /// [`Awareness::evict_stale`]).
+    pub fn with_max_clients(mut self, max_clients: Option<usize>) -> Self {
+        self.max_clients = max_clients;
+        self
+    }
+
+    /// Returns the configured maximum number of tracked client entries, if any.
+    pub fn max_clients(&self) -> Option<usize> {
+        self.max_clients
+    }
+
+    /// Updates the maximum number of tracked client entries. Setting a smaller limit does not
+    /// immediately drop existing entries; call [`Awareness::evict_stale`] to reclaim stale ones.
+    pub fn set_max_clients(&mut self, max_clients: Option<usize>) {
+        self.max_clients = max_clients;
+    }
+
+    /// Evicts all remote client entries (including disconnected tombstones) whose
+    /// `last_updated` timestamp is at least `max_age` units older than the current clock time.
+    /// The local client is never evicted.
+    ///
+    /// Returns the list of evicted [`ClientID`]s and notifies `on_change` / `on_update`
+    /// subscribers for evicted clients that previously had active state.
+    pub fn evict_stale(&mut self, max_age: Timestamp) -> Vec<ClientID> {
+        let now = self.clock.now();
+        let local_id = self.doc.client_id();
+        let mut stale_ids = Vec::new();
+        for entry in self.states.iter() {
+            let client_id = *entry.key();
+            if client_id == local_id {
+                continue;
+            }
+            if now.saturating_sub(entry.value().last_updated) >= max_age {
+                stale_ids.push(client_id);
+            }
+        }
+        let mut notified_removed = Vec::new();
+        for &client_id in &stale_ids {
+            if let Some((_, state)) = self.states.remove(&client_id) {
+                if state.data.is_some() {
+                    notified_removed.push(client_id);
+                }
+            }
+        }
+        if !notified_removed.is_empty()
+            && (self.on_update.has_subscribers() || self.on_change.has_subscribers())
+        {
+            let e = Event::new(Vec::default(), Vec::default(), notified_removed);
+            self.on_change.trigger(|fun| fun(self, &e, None));
+            self.on_update.trigger(|fun| fun(self, &e, None));
+        }
+        stale_ids
     }
 
     /// Subscribe to awareness update events.
@@ -158,11 +217,20 @@ impl Awareness {
 
     /// Clears out a state of a given client, effectively marking it as disconnected.
     pub fn remove_state(&mut self, client_id: ClientID) {
+        if let Some(limit) = self.max_clients {
+            if client_id != self.doc.client_id()
+                && !self.states.contains_key(&client_id)
+                && self.states.len() >= limit
+            {
+                return;
+            }
+        }
         let is_removed = match self.states.entry(client_id) {
             Entry::Occupied(mut e) => {
                 let state = e.get_mut();
                 let had_data = state.data.take().is_some();
                 state.clock = state.clock.saturating_add(1);
+                state.last_updated = self.clock.now();
                 had_data
             }
             Entry::Vacant(e) => {
@@ -199,7 +267,7 @@ impl Awareness {
 
     /// Sets a current [Awareness] instance state to a corresponding JSON string. This state will
     /// be replicated to other clients as part of the [AwarenessUpdate] and it will trigger an event
-    /// to be emitted if current instance was created using [Awareness::with_observer] method.
+    /// to be emitted if current instance was created using [Awareness::on_update] method.
     pub fn set_local_state<S: Serialize>(&mut self, state: S) -> Result<(), Error> {
         let json = serde_json::to_string(&state)?;
         self.set_local_state_raw(json);
@@ -208,7 +276,7 @@ impl Awareness {
 
     /// Sets a current [Awareness] instance state to a corresponding JSON string. This state will
     /// be replicated to other clients as part of the [AwarenessUpdate] and it will trigger an event
-    /// to be emitted if current instance was created using [Awareness::with_observer] method.
+    /// to be emitted if current instance was created using [Awareness::on_update] method.
     pub fn set_local_state_raw<S: Into<Arc<str>>>(&mut self, json: S) {
         let client_id = self.doc.client_id();
         let now = self.clock.now();
@@ -299,7 +367,7 @@ impl Awareness {
     /// Applies an update (incoming from remote channel or generated using [Awareness::update] /
     /// [Awareness::update_with_clients] methods) and modifies a state of a current instance.
     ///
-    /// If current instance has an observer channel (see: [Awareness::with_observer]), applied
+    /// If current instance has an observer channel (see: [Awareness::on_update]), applied
     /// changes will also be emitted as events.
     pub fn apply_update(&mut self, update: AwarenessUpdate) -> Result<(), Error> {
         let gen_summary = self.on_update.has_subscribers() || self.on_change.has_subscribers();
@@ -310,7 +378,7 @@ impl Awareness {
     /// Applies an update (incoming from remote channel or generated using [Awareness::update] /
     /// [Awareness::update_with_clients] methods) and modifies a state of a current instance.
     ///
-    /// If current instance has an observer channel (see: [Awareness::with_observer]), applied
+    /// If current instance has an observer channel (see: [Awareness::on_update]), applied
     /// changes will also be emitted as events.
     pub fn apply_update_with<O: Into<Origin>>(
         &mut self,
@@ -326,7 +394,7 @@ impl Awareness {
     /// [Awareness::update_with_clients] methods) and modifies a state of a current instance.
     /// Returns an [AwarenessUpdateSummary] object informing about the changes that were applied.
     ///
-    /// If current instance has an observer channel (see: [Awareness::with_observer]), applied
+    /// If current instance has an observer channel (see: [Awareness::on_update]), applied
     /// changes will also be emitted as events.
     pub fn apply_update_summary(
         &mut self,
@@ -339,7 +407,7 @@ impl Awareness {
     /// [Awareness::update_with_clients] methods) and modifies a state of a current instance.
     /// Returns an [AwarenessUpdateSummary] object informing about the changes that were applied.
     ///
-    /// If current instance has an observer channel (see: [Awareness::with_observer]), applied
+    /// If current instance has an observer channel (see: [Awareness::on_update]), applied
     /// changes will also be emitted as events.
     pub fn apply_update_summary_with<O: Into<Origin>>(
         &mut self,
@@ -363,6 +431,14 @@ impl Awareness {
         let mut removed = Vec::new();
 
         for (client_id, entry) in update.clients {
+            if let Some(limit) = self.max_clients {
+                if client_id != self.doc.client_id()
+                    && !self.states.contains_key(&client_id)
+                    && self.states.len() >= limit
+                {
+                    continue;
+                }
+            }
             let mut clock = entry.clock;
             let new: Option<_> = if entry.json.as_ref() == NULL_STR {
                 None

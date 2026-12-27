@@ -45,7 +45,7 @@ impl Serialize for Any {
             Any::Map(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
                 let mut sorted: Vec<_> = entries.iter().collect();
-                sorted.sort_unstable_by(|(l, _), (r, _)| l.cmp(r));
+                sorted.sort_unstable_by_key(|(l, _)| *l);
                 for (key, value) in sorted {
                     map.serialize_entry(key, value)?;
                 }
@@ -168,9 +168,9 @@ impl Serializer for AnySerializer {
     }
 
     #[inline]
-    fn serialize_some<T: ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error>
+    fn serialize_some<T>(self, value: &T) -> Result<Self::Ok, Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         value.serialize(self)
     }
@@ -196,19 +196,19 @@ impl Serializer for AnySerializer {
     }
 
     #[inline]
-    fn serialize_newtype_struct<T: ?Sized>(
+    fn serialize_newtype_struct<T>(
         self,
         _name: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         value.serialize(self)
     }
 
     #[inline]
-    fn serialize_newtype_variant<T: ?Sized>(
+    fn serialize_newtype_variant<T>(
         self,
         _name: &'static str,
         _variant_index: u32,
@@ -216,7 +216,7 @@ impl Serializer for AnySerializer {
         value: &T,
     ) -> Result<Self::Ok, Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         Ok(Any::from(HashMap::from([(
             variant.to_string(),
@@ -308,9 +308,9 @@ impl SerializeSeq for AnyArraySerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_element<T: ?Sized>(&mut self, value: &T) -> Result<(), Self::Error>
+    fn serialize_element<T>(&mut self, value: &T) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         self.array.push(value.serialize(AnySerializer)?);
         Ok(())
@@ -325,9 +325,9 @@ impl SerializeTuple for AnyArraySerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_element<T: ?Sized>(&mut self, value: &T) -> Result<(), Self::Error>
+    fn serialize_element<T>(&mut self, value: &T) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         serde::ser::SerializeSeq::serialize_element(self, value)
     }
@@ -341,9 +341,9 @@ impl SerializeTupleStruct for AnyArraySerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_field<T: ?Sized>(&mut self, value: &T) -> Result<(), Self::Error>
+    fn serialize_field<T>(&mut self, value: &T) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         serde::ser::SerializeSeq::serialize_element(self, value)
     }
@@ -362,9 +362,9 @@ impl SerializeMap for AnyMapSerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_key<T: ?Sized>(&mut self, key: &T) -> Result<(), Self::Error>
+    fn serialize_key<T>(&mut self, key: &T) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         self.next_key = Some(match key.serialize(AnySerializer)? {
             Any::String(s) => s.to_string(),
@@ -373,9 +373,9 @@ impl SerializeMap for AnyMapSerializer {
         Ok(())
     }
 
-    fn serialize_value<T: ?Sized>(&mut self, value: &T) -> Result<(), Self::Error>
+    fn serialize_value<T>(&mut self, value: &T) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         let key = self.next_key.take();
         let key = key.expect("serialize_value must not be called before serialize_key");
@@ -392,13 +392,13 @@ impl SerializeStruct for AnyMapSerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_field<T: ?Sized>(
+    fn serialize_field<T>(
         &mut self,
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         self.map
             .insert(key.to_string(), value.serialize(AnySerializer)?);
@@ -419,9 +419,9 @@ impl SerializeTupleVariant for AnyTupleVariantSerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_field<T: ?Sized>(&mut self, value: &T) -> Result<(), Self::Error>
+    fn serialize_field<T>(&mut self, value: &T) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         SerializeSeq::serialize_element(&mut self.array_serializer, value)
     }
@@ -444,13 +444,13 @@ impl SerializeStructVariant for AnyStructVariantSerializer {
     type Ok = Any;
     type Error = AnySerializeError;
 
-    fn serialize_field<T: ?Sized>(
+    fn serialize_field<T>(
         &mut self,
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error>
     where
-        T: Serialize,
+        T: ?Sized + Serialize,
     {
         SerializeStruct::serialize_field(&mut self.map_serializer, key, value)
     }
@@ -528,7 +528,7 @@ mod test {
     #[test]
     fn test_serialize_any_to_map() {
         assert_eq!(
-            serde_json::to_value(&Any::from(HashMap::from([
+            serde_json::to_value(Any::from(HashMap::from([
                 ("key1".into(), Any::from(true)),
                 ("key2".into(), Any::from(1))
             ])))
@@ -540,7 +540,7 @@ mod test {
     #[test]
     fn test_serialize_any_to_complex_map() {
         assert_eq!(
-            serde_json::to_value(&Any::from(HashMap::from([
+            serde_json::to_value(Any::from(HashMap::from([
                 ("key1".into(), Any::from(true)),
                 ("key2".into(), Any::from(1)),
                 (

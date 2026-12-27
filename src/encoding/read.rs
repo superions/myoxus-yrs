@@ -46,6 +46,7 @@ pub enum MalformedKind {
     InvalidClientId,
     MaxDepthExceeded,
     LimitExceeded,
+    TrailingBytes,
 }
 
 impl Display for MalformedKind {
@@ -58,6 +59,7 @@ impl Display for MalformedKind {
             MalformedKind::InvalidClientId => write!(f, "client ID out of valid range"),
             MalformedKind::MaxDepthExceeded => write!(f, "maximum nesting depth exceeded"),
             MalformedKind::LimitExceeded => write!(f, "decoder resource limit exceeded"),
+            MalformedKind::TrailingBytes => write!(f, "unexpected trailing bytes after decoded payload"),
         }
     }
 }

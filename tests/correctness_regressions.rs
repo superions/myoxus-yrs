@@ -5,8 +5,9 @@ use std::sync::Arc;
 use yrs::block::{ClientID, BLOCK_ITEM_STRING_REF_NUMBER};
 use yrs::encoding::serde::from_any;
 use yrs::encoding::write::Write;
-use yrs::types::text::YChange;
 use yrs::types::ToJson;
+#[cfg(feature = "weak")]
+use yrs::types::text::YChange;
 use yrs::updates::decoder::Decode;
 use yrs::updates::encoder::{Encode, Encoder, EncoderV1};
 use yrs::{
@@ -325,7 +326,7 @@ fn yrs04_sticky_index_root_after_and_undo_merged_redone_issue_674_799() {
     assert_eq!(text.get_string(&doc.transact()), "abc");
 
     // StickyIndex at root Assoc::After resolves cleanly
-    let end_idx = text.sticky_index(&mut doc.transact_mut(), 3, Assoc::After);
+    let end_idx = text.sticky_index(&doc.transact_mut(), 3, Assoc::After);
     assert!(end_idx.is_some());
 }
 
@@ -342,7 +343,7 @@ fn yrs04_weak_quote_inverted_range_and_unlink_all_and_diff_emoji() {
     }
     let txn = doc.transact();
     // Inverted range must return Err(OutOfBounds), never underflow panic
-    assert!(text.quote(&txn, 3..1).is_err());
+    assert!(text.quote(&txn, std::ops::Range { start: 3, end: 1 }).is_err());
     // Valid quote over emoji + DiffAssembler::process with start/end inside emoji text
     let quote_prelim = text.quote(&txn, 1..5).unwrap(); // bytes 1..5 == "😀"
     drop(txn);

@@ -12,11 +12,13 @@ const SEED: u64 = 0xdeadbeaf;
 
 enum TextOp {
     Insert(u32, String),
+    #[allow(dead_code)]
     Delete(u32, u32),
 }
 
 enum ArrayOp {
     Insert(u32, Vec<u32>),
+    #[allow(dead_code)]
     Delete(u32, u32),
 }
 
@@ -24,7 +26,6 @@ fn b1_1(rng: &mut Rng, size: usize) -> Vec<TextOp> {
     let sample: Vec<_> = (0..size).map(|_| rng.alphanumeric().to_string()).collect();
 
     (0..size as u32)
-        .into_iter()
         .zip(sample)
         .map(|(i, str)| TextOp::Insert(i, str))
         .collect()
@@ -39,7 +40,6 @@ fn b1_3(rng: &mut Rng, size: usize) -> Vec<TextOp> {
     let sample: Vec<_> = (0..size).map(|_| rng.alphanumeric().to_string()).collect();
 
     (0..size as u32)
-        .into_iter()
         .zip(sample)
         .map(|(_, str)| TextOp::Insert(0, str))
         .collect()
@@ -49,7 +49,6 @@ fn b1_4(rng: &mut Rng, size: usize) -> Vec<TextOp> {
     let sample: Vec<_> = (0..size).map(|_| rng.alphanumeric().to_string()).collect();
 
     (0..size as u32)
-        .into_iter()
         .zip(sample)
         .map(|(i, str)| {
             let idx = rng.u32(0..i.max(1));
@@ -65,7 +64,6 @@ fn gen_string(rng: &mut Rng, min: usize, max: usize) -> String {
 
 fn b1_5(rng: &mut Rng, size: usize) -> Vec<TextOp> {
     (0..size as u32)
-        .into_iter()
         .map(|i| {
             let str = gen_string(rng, 2, 10);
             let idx = rng.u32(0..i.max(1));
@@ -74,6 +72,7 @@ fn b1_5(rng: &mut Rng, size: usize) -> Vec<TextOp> {
         .collect()
 }
 
+#[allow(dead_code)]
 fn b1_6(rng: &mut Rng, size: usize) -> Vec<TextOp> {
     let s: String = (0..size).map(|_| rng.alphanumeric()).collect();
     let len = s.len() as u32;
@@ -83,7 +82,6 @@ fn b1_6(rng: &mut Rng, size: usize) -> Vec<TextOp> {
 fn b1_7(rng: &mut Rng, size: usize) -> Vec<TextOp> {
     let total_len = Cell::new(0u32);
     (0..size as u32)
-        .into_iter()
         .map(|_| {
             let total = total_len.get();
             let idx = if total == 0 { 0 } else { rng.u32(0..total) };
@@ -132,7 +130,7 @@ fn b1_11(rng: &mut Rng, size: usize) -> Vec<ArrayOp> {
         .collect()
 }
 
-fn text_benchmark<F>(c: &mut Criterion, name: &str, gen: F)
+fn text_benchmark<F>(c: &mut Criterion, name: &str, generator: F)
 where
     F: FnOnce(&mut Rng, usize) -> Vec<TextOp>,
 {
@@ -140,7 +138,7 @@ where
         let doc = Doc::new();
         let txt = doc.get_or_insert_text("text");
         let mut rng = Rng::with_seed(SEED);
-        let ops = gen(&mut rng, N);
+        let ops = generator(&mut rng, N);
         (doc, txt, ops)
     };
 
@@ -161,7 +159,7 @@ where
     );
 }
 
-fn array_benchmark<F>(c: &mut Criterion, name: &str, gen: F)
+fn array_benchmark<F>(c: &mut Criterion, name: &str, generator: F)
 where
     F: FnOnce(&mut Rng, usize) -> Vec<ArrayOp>,
 {
@@ -169,7 +167,7 @@ where
         let doc = Doc::new();
         let array = doc.get_or_insert_array("text");
         let mut rng = Rng::with_seed(SEED);
-        let ops = gen(&mut rng, N);
+        let ops = generator(&mut rng, N);
         (doc, array, ops)
     };
 
@@ -192,7 +190,7 @@ where
     );
 }
 
-fn concurrent_text_benchmark<F>(c: &mut Criterion, name: &str, gen: F)
+fn concurrent_text_benchmark<F>(c: &mut Criterion, name: &str, generator: F)
 where
     F: FnOnce(&mut Rng, usize) -> Vec<(TextOp, TextOp)>,
 {
@@ -204,7 +202,7 @@ where
         let t2 = d2.get_or_insert_text("text");
 
         let mut rng = Rng::with_seed(SEED);
-        let ops = gen(&mut rng, N);
+        let ops = generator(&mut rng, N);
         (d1, t1, d2, t2, ops)
     };
 
@@ -229,8 +227,8 @@ where
                     apply(&mut txn2, t2, o2);
                     let u2 = txn2.encode_update_v1();
 
-                    txn1.apply_update(Update::decode_v1(u2.as_slice()).unwrap());
-                    txn2.apply_update(Update::decode_v1(u1.as_slice()).unwrap());
+                    txn1.apply_update(Update::decode_v1(u2.as_slice()).unwrap()).unwrap();
+                    txn2.apply_update(Update::decode_v1(u1.as_slice()).unwrap()).unwrap();
                 }
             });
         },
@@ -247,7 +245,6 @@ fn b2_1(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
 
 fn b2_2(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
     (0..size as u32)
-        .into_iter()
         .map(|i| {
             let ca = rng.alphanumeric();
             let ia = rng.u32(0..i.max(1));
@@ -267,7 +264,6 @@ fn b2_3(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
     let total_len1 = Cell::new(0u32);
     let total_len2 = Cell::new(0u32);
     (0..size as u32)
-        .into_iter()
         .map(|_| {
             let t1 = total_len1.get();
             let i1 = rng.u32(0..t1.max(1));
@@ -304,7 +300,6 @@ fn b2_4(rng: &mut Rng, size: usize) -> Vec<(TextOp, TextOp)> {
     }
 
     (0..size as u32)
-        .into_iter()
         .map(|_| {
             let o1 = make_op(rng, &mut total_len1);
             let o2 = make_op(rng, &mut total_len2);
@@ -319,7 +314,6 @@ where
     F: Fn(&MapRef, &mut TransactionMut, usize),
 {
     let input: Vec<_> = (0..SQRT_N)
-        .into_iter()
         .map(|i| {
             let doc = Doc::new();
             let map = doc.get_or_insert_map("map");
@@ -334,11 +328,11 @@ where
 
     c.bench_with_input(BenchmarkId::new(name, SQRT_N), &input, |b, input| {
         b.iter(|| {
-            let mut iter = input.into_iter();
+            let mut iter = input.iter();
             let (doc, _) = iter.next().unwrap();
             let mut txn = doc.transact_mut();
-            while let Some((_, update)) = iter.next() {
-                txn.apply_update(Update::decode_v1(update.as_slice()).unwrap());
+            for (_, update) in iter {
+                txn.apply_update(Update::decode_v1(update.as_slice()).unwrap()).unwrap();
             }
         });
     });
@@ -366,7 +360,6 @@ fn b3_3(map: &MapRef, txn: &mut TransactionMut, i: usize) {
 
 fn b3_4(c: &mut Criterion, name: &str) {
     let input: Vec<_> = (0..SQRT_N)
-        .into_iter()
         .map(|i| {
             let doc = Doc::new();
             let array = doc.get_or_insert_array("array");
@@ -381,11 +374,11 @@ fn b3_4(c: &mut Criterion, name: &str) {
 
     c.bench_with_input(BenchmarkId::new(name, SQRT_N), &input, |b, input| {
         b.iter(|| {
-            let mut iter = input.into_iter();
+            let mut iter = input.iter();
             let (doc, _) = iter.next().unwrap();
             let mut txn = doc.transact_mut();
-            while let Some((_, update)) = iter.next() {
-                txn.apply_update(Update::decode_v1(update.as_slice()).unwrap());
+            for (_, update) in iter {
+                txn.apply_update(Update::decode_v1(update.as_slice()).unwrap()).unwrap();
             }
         });
     });
@@ -426,7 +419,7 @@ fn b4_2(c: &mut Criterion, name: &str) {
         |b, (doc, _txt, buf)| {
             b.iter(|| {
                 let mut txn = doc.transact_mut();
-                txn.apply_update(Update::decode_v1(buf.as_slice()).unwrap());
+                txn.apply_update(Update::decode_v1(buf.as_slice()).unwrap()).unwrap();
             });
         },
     );

@@ -2,13 +2,12 @@ use crate::block::{EmbedPrelim, ItemContent, ItemPtr, Prelim, Unused};
 use crate::block_iter::BlockIter;
 use crate::encoding::read::Error;
 use crate::encoding::serde::from_any;
-use crate::sticky_index::StickyIndex;
 use crate::transaction::TransactionMut;
 use crate::types::{
     event_change_set, AsPrelim, Branch, BranchPtr, Change, ChangeSet, DefaultPrelim, In, Out, Path,
     RootRef, SharedRef, ToJson, TypeRef,
 };
-use crate::{Any, Assoc, DeepObservable, IndexedSequence, Observable, ReadTxn, ID};
+use crate::{Any, DeepObservable, IndexedSequence, Observable, ReadTxn, ID};
 use serde::de::DeserializeOwned;
 use std::borrow::Borrow;
 use std::cell::OnceCell;
@@ -27,7 +26,7 @@ use std::ops::{Deref, DerefMut};
 ///
 /// - JSON-like primitives (booleans, numbers, strings, JSON maps, arrays etc.) are counted
 ///   individually.
-/// - Text chunks inserted by [Text] data structure: each character becomes an element of an
+/// - Text chunks inserted by [crate::Text] data structure: each character becomes an element of an
 ///   array.
 /// - Embedded and binary values: they count as a single element even though they correspond of
 ///   multiple bytes.
@@ -116,7 +115,7 @@ impl TryFrom<ItemPtr> for ArrayRef {
     type Error = ItemPtr;
 
     fn try_from(value: ItemPtr) -> Result<Self, Self::Error> {
-        if let Some(branch) = value.clone().as_branch() {
+        if let Some(branch) = value.as_branch() {
             Ok(ArrayRef::from(branch))
         } else {
             Err(value)
@@ -346,7 +345,7 @@ where
         ArrayIter {
             inner: BlockIter::new(array.0),
             txn,
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
 }
@@ -359,7 +358,7 @@ where
         ArrayIter {
             inner: BlockIter::new(BranchPtr::from(array)),
             txn,
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
 }
@@ -378,7 +377,7 @@ where
             let mut buf = [Out::default(); 1];
             let txn = self.txn.borrow();
             if self.inner.slice(txn, &mut buf) != 0 {
-                Some(std::mem::replace(&mut buf[0], Out::default()))
+                Some(std::mem::take(&mut buf[0]))
             } else {
                 None
             }
@@ -393,7 +392,7 @@ impl From<BranchPtr> for ArrayRef {
 }
 
 /// A preliminary array. It can be used to initialize an [ArrayRef], when it's about to be nested
-/// into another Yrs data collection, such as [Map] or another [ArrayRef].
+/// into another Yrs data collection, such as [crate::Map] or another [ArrayRef].
 #[repr(transparent)]
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ArrayPrelim(Vec<In>);
@@ -455,10 +454,10 @@ impl Prelim for ArrayPrelim {
     }
 }
 
-impl Into<EmbedPrelim<ArrayPrelim>> for ArrayPrelim {
+impl From<ArrayPrelim> for EmbedPrelim<ArrayPrelim> {
     #[inline]
-    fn into(self) -> EmbedPrelim<ArrayPrelim> {
-        EmbedPrelim::Shared(self)
+    fn from(val: ArrayPrelim) -> Self {
+        EmbedPrelim::Shared(val)
     }
 }
 
@@ -501,7 +500,7 @@ pub struct ArrayEvent {
 
 impl ArrayEvent {
     pub(crate) fn new(branch_ref: BranchPtr) -> Self {
-        let current_target = branch_ref.clone();
+        let current_target = branch_ref;
         ArrayEvent {
             target: ArrayRef::from(branch_ref),
             current_target,
@@ -544,13 +543,15 @@ impl ArrayEvent {
 }
 
 #[cfg(test)]
+#[allow(clippy::type_complexity)]
+#[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
 mod test {
     use crate::block::ClientID;
     use crate::test_utils::{exchange_updates, run_scenario, RngExt};
     use crate::types::map::MapPrelim;
     use crate::types::{Change, DeepObservable, Event, Out, Path, PathSegment, ToJson};
     use crate::{
-        any, Any, Array, ArrayPrelim, Assoc, Doc, Map, MapRef, Observable, SharedRef, StateVector,
+        any, Any, Array, ArrayPrelim, Doc, Map, MapRef, Observable, SharedRef, StateVector,
         Transact, Update, WriteTxn, ID,
     };
     use std::collections::{HashMap, HashSet};
@@ -1077,6 +1078,7 @@ mod test {
     use arc_swap::ArcSwapOption;
     use fastrand::Rng;
     use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+    #[cfg(feature = "sync")]
     use std::time::Duration;
 
     static UNIQUE_NUMBER: AtomicI64 = AtomicI64::new(0);
@@ -1092,7 +1094,6 @@ mod test {
             let unique_number = get_unique_number();
             let len = rng.between(1, 4);
             let content: Vec<_> = (0..len)
-                .into_iter()
                 .map(|_| Any::from(unique_number))
                 .collect();
             let mut pos = rng.between(0, yarray.len(&txn)) as usize;

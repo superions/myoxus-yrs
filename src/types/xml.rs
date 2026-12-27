@@ -218,12 +218,12 @@ impl TryFrom<ItemPtr> for XmlOut {
     type Error = ItemPtr;
 
     fn try_from(value: ItemPtr) -> Result<Self, Self::Error> {
-        if let Some(branch) = value.clone().as_branch() {
+        if let Some(branch) = value.as_branch() {
             match branch.type_ref {
                 TypeRef::XmlElement(_) => Ok(XmlOut::Element(XmlElementRef::from(branch))),
                 TypeRef::XmlFragment => Ok(XmlOut::Fragment(XmlFragmentRef::from(branch))),
                 TypeRef::XmlText => Ok(XmlOut::Text(XmlTextRef::from(branch))),
-                _ => return Err(value),
+                _ => Err(value),
             }
         } else {
             Err(value)
@@ -256,6 +256,8 @@ impl IndexedSequence for XmlElementRef {}
 impl AsRef<XmlFragmentRef> for XmlElementRef {
     #[inline]
     fn as_ref(&self) -> &XmlFragmentRef {
+        // SAFETY: Both `XmlElementRef` and `XmlFragmentRef` are `#[repr(transparent)]` wrappers around
+        // `BranchPtr`, so `&XmlElementRef` and `&XmlFragmentRef` have identical layout and alignment.
         unsafe { std::mem::transmute(self) }
     }
 }
@@ -263,6 +265,8 @@ impl AsRef<XmlFragmentRef> for XmlElementRef {
 impl AsRef<ArrayRef> for XmlElementRef {
     #[inline]
     fn as_ref(&self) -> &ArrayRef {
+        // SAFETY: Both `XmlElementRef` and `ArrayRef` are `#[repr(transparent)]` wrappers around
+        // `BranchPtr`, so `&XmlElementRef` and `&ArrayRef` have identical layout and alignment.
         unsafe { std::mem::transmute(self) }
     }
 }
@@ -371,7 +375,7 @@ impl TryFrom<ItemPtr> for XmlElementRef {
     type Error = ItemPtr;
 
     fn try_from(value: ItemPtr) -> Result<Self, Self::Error> {
-        if let Some(branch) = value.clone().as_branch() {
+        if let Some(branch) = value.as_branch() {
             Ok(Self::from(branch))
         } else {
             Err(value)
@@ -456,10 +460,10 @@ impl Prelim for XmlElementPrelim {
     }
 }
 
-impl Into<EmbedPrelim<XmlElementPrelim>> for XmlElementPrelim {
+impl From<XmlElementPrelim> for EmbedPrelim<XmlElementPrelim> {
     #[inline]
-    fn into(self) -> EmbedPrelim<XmlElementPrelim> {
-        EmbedPrelim::Shared(self)
+    fn from(val: XmlElementPrelim) -> Self {
+        EmbedPrelim::Shared(val)
     }
 }
 
@@ -473,9 +477,9 @@ impl From<XmlElementPrelim> for In {
 /// A shared data type used for collaborative text editing, that can be used in a context of
 /// [XmlElementRef] node. It enables multiple users to add and remove chunks of text in efficient
 /// manner. This type is internally represented as a mutable double-linked list of text chunks
-/// - an optimization occurs during [Transaction::commit], which allows to squash multiple
-/// consecutively inserted characters together as a single chunk of text even between transaction
-/// boundaries in order to preserve more efficient memory model.
+/// - an optimization occurs during [crate::TransactionMut::commit], which allows to squash multiple
+///   consecutively inserted characters together as a single chunk of text even between transaction
+///   boundaries in order to preserve more efficient memory model.
 ///
 /// Just like [XmlElementRef], [XmlTextRef] can be marked with extra metadata in form of attributes.
 ///
@@ -594,6 +598,8 @@ impl crate::Quotable for XmlTextRef {}
 impl AsRef<TextRef> for XmlTextRef {
     #[inline]
     fn as_ref(&self) -> &TextRef {
+        // SAFETY: Both `XmlTextRef` and `TextRef` are `#[repr(transparent)]` wrappers around
+        // `BranchPtr`, so `&XmlTextRef` and `&TextRef` have identical layout and alignment.
         unsafe { std::mem::transmute(self) }
     }
 }
@@ -632,7 +638,7 @@ impl TryFrom<ItemPtr> for XmlTextRef {
     type Error = ItemPtr;
 
     fn try_from(value: ItemPtr) -> Result<Self, Self::Error> {
-        if let Some(branch) = value.clone().as_branch() {
+        if let Some(branch) = value.as_branch() {
             Ok(Self::from(branch))
         } else {
             Err(value)
@@ -718,10 +724,10 @@ impl Prelim for XmlTextPrelim {
     }
 }
 
-impl Into<EmbedPrelim<XmlTextPrelim>> for XmlTextPrelim {
+impl From<XmlTextPrelim> for EmbedPrelim<XmlTextPrelim> {
     #[inline]
-    fn into(self) -> EmbedPrelim<XmlTextPrelim> {
-        EmbedPrelim::Shared(self)
+    fn from(val: XmlTextPrelim) -> Self {
+        EmbedPrelim::Shared(val)
     }
 }
 
@@ -804,6 +810,8 @@ impl XmlFragmentRef {
 impl AsRef<ArrayRef> for XmlFragmentRef {
     #[inline]
     fn as_ref(&self) -> &ArrayRef {
+        // SAFETY: Both `XmlFragmentRef` and `ArrayRef` are `#[repr(transparent)]` wrappers around
+        // `BranchPtr`, so `&XmlFragmentRef` and `&ArrayRef` have identical layout and alignment.
         unsafe { std::mem::transmute(self) }
     }
 }
@@ -844,7 +852,7 @@ impl TryFrom<ItemPtr> for XmlFragmentRef {
     type Error = ItemPtr;
 
     fn try_from(value: ItemPtr) -> Result<Self, Self::Error> {
-        if let Some(branch) = value.clone().as_branch() {
+        if let Some(branch) = value.as_branch() {
             Ok(Self::from(branch))
         } else {
             Err(value)
@@ -913,10 +921,10 @@ impl Prelim for XmlFragmentPrelim {
     }
 }
 
-impl Into<EmbedPrelim<XmlFragmentPrelim>> for XmlFragmentPrelim {
+impl From<XmlFragmentPrelim> for EmbedPrelim<XmlFragmentPrelim> {
     #[inline]
-    fn into(self) -> EmbedPrelim<XmlFragmentPrelim> {
-        EmbedPrelim::Shared(self)
+    fn from(val: XmlFragmentPrelim) -> Self {
+        EmbedPrelim::Shared(val)
     }
 }
 
@@ -963,6 +971,8 @@ impl From<BranchPtr> for XmlHookRef {
 impl AsRef<MapRef> for XmlHookRef {
     #[inline]
     fn as_ref(&self) -> &MapRef {
+        // SAFETY: Both `XmlHookRef` and `MapRef` are `#[repr(transparent)]` wrappers around
+        // `BranchPtr`, so `&XmlHookRef` and `&MapRef` have identical layout and alignment.
         unsafe { std::mem::transmute(self) }
     }
 }
@@ -1165,7 +1175,7 @@ pub trait XmlFragment: AsRef<Branch> {
     }
 }
 
-/// Iterator over the attributes (key-value pairs represented as a strings) of an [XmlElement].
+/// Iterator over the attributes (key-value pairs represented as a strings) of an [XmlElementRef].
 pub struct Attributes<'a, B, T>(Entries<'a, B, T>);
 
 impl<'a, B, T> Attributes<'a, B, T>
@@ -1189,7 +1199,7 @@ where
     fn next(&mut self) -> Option<Self::Item> {
         let (key, block) = self.0.next()?;
         match block.content.get_last() {
-            Some(value) => Some((key.as_ref(), value)),
+            Some(value) => Some((key, value)),
             None => self.next(),
         }
     }
@@ -1215,7 +1225,7 @@ impl<'a, T: ReadTxn> Iterator for XmlNodes<'a, T> {
     }
 }
 
-/// An iterator over [XmlElement] successors, working in a recursive depth-first manner.
+/// An iterator over [XmlElementRef] successors, working in a recursive depth-first manner.
 pub struct TreeWalker<'a, B, T> {
     current: Option<&'a Item>,
     root: TypePtr,
@@ -1235,7 +1245,7 @@ where
             root: TypePtr::Branch(BranchPtr::from(root)),
             first_call: true,
             _txn: txn,
-            _marker: PhantomData::default(),
+            _marker: PhantomData,
         }
     }
 }
@@ -1306,7 +1316,7 @@ where
     }
 }
 
-/// Event generated by [XmlText::observe] method. Emitted during transaction commit phase.
+/// Event generated by [crate::Observable::observe] method. Emitted during transaction commit phase.
 pub struct XmlTextEvent {
     pub(crate) current_target: BranchPtr,
     target: XmlTextRef,
@@ -1317,7 +1327,7 @@ pub struct XmlTextEvent {
 
 impl XmlTextEvent {
     pub(crate) fn new(branch_ref: BranchPtr, key_changes: HashSet<Option<Arc<str>>>) -> Self {
-        let current_target = branch_ref.clone();
+        let current_target = branch_ref;
         let target = XmlTextRef::from(branch_ref);
         XmlTextEvent {
             target,
@@ -1328,17 +1338,17 @@ impl XmlTextEvent {
         }
     }
 
-    /// Returns a [XmlText] instance which emitted this event.
+    /// Returns a [XmlTextRef] instance which emitted this event.
     pub fn target(&self) -> &XmlTextRef {
         &self.target
     }
 
-    /// Returns a path from root type down to [XmlText] instance which emitted this event.
+    /// Returns a path from root type down to [XmlTextRef] instance which emitted this event.
     pub fn path(&self) -> Path {
         Branch::path(self.current_target, self.target.0)
     }
 
-    /// Returns a summary of text changes made over corresponding [XmlText] collection within
+    /// Returns a summary of text changes made over corresponding [XmlTextRef] collection within
     /// bounds of current transaction.
     pub fn delta(&self, txn: &TransactionMut) -> &[Delta] {
         self.delta
@@ -1346,7 +1356,7 @@ impl XmlTextEvent {
             .as_slice()
     }
 
-    /// Returns a summary of attribute changes made over corresponding [XmlText] collection within
+    /// Returns a summary of attribute changes made over corresponding [XmlTextRef] collection within
     /// bounds of current transaction.
     pub fn keys(&self, txn: &TransactionMut) -> &HashMap<Arc<str>, EntryChange> {
         self.keys.get_or_init(|| {
@@ -1405,7 +1415,7 @@ impl<'a, T> DoubleEndedIterator for Siblings<'a, T> {
     }
 }
 
-/// Event generated by [XmlElement::observe] method. Emitted during transaction commit phase.
+/// Event generated by [crate::Observable::observe] method. Emitted during transaction commit phase.
 pub struct XmlEvent {
     pub(crate) current_target: BranchPtr,
     target: XmlOut,
@@ -1417,7 +1427,7 @@ pub struct XmlEvent {
 
 impl XmlEvent {
     pub(crate) fn new(branch_ref: BranchPtr, key_changes: HashSet<Option<Arc<str>>>) -> Self {
-        let current_target = branch_ref.clone();
+        let current_target = branch_ref;
         let children_changed = key_changes.iter().any(Option::is_none);
         XmlEvent {
             target: XmlOut::try_from(branch_ref).unwrap(),
@@ -1434,17 +1444,17 @@ impl XmlEvent {
         self.children_changed
     }
 
-    /// Returns a [XmlElement] instance which emitted this event.
+    /// Returns a [XmlElementRef] instance which emitted this event.
     pub fn target(&self) -> &XmlOut {
         &self.target
     }
 
-    /// Returns a path from root type down to [XmlElement] instance which emitted this event.
+    /// Returns a path from root type down to [XmlElementRef] instance which emitted this event.
     pub fn path(&self) -> Path {
         Branch::path(self.current_target, self.target.as_ptr())
     }
 
-    /// Returns a summary of XML child nodes changed within corresponding [XmlElement] collection
+    /// Returns a summary of XML child nodes changed within corresponding [XmlElementRef] collection
     /// within bounds of current transaction.
     pub fn delta(&self, txn: &TransactionMut) -> &[Change] {
         self.changes(txn).delta.as_slice()
@@ -1462,7 +1472,7 @@ impl XmlEvent {
         &self.changes(txn).deleted
     }
 
-    /// Returns a summary of attribute changes made over corresponding [XmlElement] collection
+    /// Returns a summary of attribute changes made over corresponding [XmlElementRef] collection
     /// within bounds of current transaction.
     pub fn keys(&self, txn: &TransactionMut) -> &HashMap<Arc<str>, EntryChange> {
         self.keys.get_or_init(|| {
@@ -1478,6 +1488,7 @@ impl XmlEvent {
 }
 
 #[cfg(test)]
+#[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
 mod test {
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;

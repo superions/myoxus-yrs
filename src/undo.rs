@@ -113,10 +113,10 @@ impl<M: Serialize> Serialize for StackGuard<'_, M> {
 /// Users can also subscribe to change notifications observed by undo manager:
 /// - [UndoManager::observe_item_added], which is fired every time a new [StackItem] is created.
 /// - [UndoManager::observe_item_updated], which is fired every time when an existing [StackItem]
-///    had been extended due to new document changes arriving before capture timeout for that stack
-///    item finished.
+///   had been extended due to new document changes arriving before capture timeout for that stack
+///   item finished.
 /// - [UndoManager::observe_item_popped], which is fired whenever [StackItem] is being from undo
-///    manager as a result of calling either [UndoManager::undo] or [UndoManager::redo] method.
+///   manager as a result of calling either [UndoManager::undo] or [UndoManager::redo] method.
 pub struct UndoManager<M> {
     state: Arc<Mutex<Inner<M>>>,
 }
@@ -182,6 +182,13 @@ fn is_in_scope(scope: &HashSet<BranchID>, mut ptr: Option<ItemPtr>) -> bool {
     false
 }
 
+#[cfg(not(target_family = "wasm"))]
+impl<M: Meta + 'static> Default for UndoManager<M> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<M> UndoManager<M>
 where
     M: Meta + 'static,
@@ -201,6 +208,7 @@ where
     pub fn with_options(mut options: Options<M>) -> Self {
         let undo_stack = UndoStack(std::mem::take(&mut options.init_undo_stack));
         let redo_stack = UndoStack(std::mem::take(&mut options.init_redo_stack));
+        #[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
         let state = Arc::new(Mutex::new(Inner {
             scope: HashMap::new(),
             options,
@@ -209,9 +217,13 @@ where
             undoing: false,
             redoing: false,
             last_change: 0,
+            #[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
             observer_added: Arc::new(Observer::new()),
+            #[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
             observer_updated: Arc::new(Observer::new()),
+            #[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
             observer_popped: Arc::new(Observer::new()),
+            #[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
             observer_cleared: Arc::new(Observer::new()),
             docs: HashMap::new(),
         }));
@@ -921,7 +933,7 @@ pub struct Options<M> {
     /// If not provided, it will track only updates made within transaction with no origin defined.
     pub tracked_origins: HashSet<Origin>,
 
-    /// Custom logic decider, that along with [tracked_origins] can be used to determine if
+    /// Custom logic decider, that along with `tracked_origins` can be used to determine if
     /// transaction changes should be captured or not.
     pub capture_transaction: Option<CaptureTransactionFn>,
 
@@ -953,7 +965,7 @@ impl<M> Default for Options<M> {
 }
 
 /// A unit of work for the [UndoManager]. It contains a compressed information about all updates and
-/// deletions tracked by a corresponding undo manager. Whenever an [UndoManger::undo] or
+/// deletions tracked by a corresponding undo manager. Whenever an [UndoManager::undo] or
 /// [UndoManager::redo] methods are called a last [StackItem] is being used to modify a state of
 /// the document.
 ///
@@ -1116,6 +1128,8 @@ pub enum EventKind {
 }
 
 #[cfg(test)]
+#[allow(clippy::field_reassign_with_default)]
+#[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
 mod test {
     use std::collections::HashMap;
     use std::convert::TryInto;
@@ -1528,9 +1542,9 @@ mod test {
             let mut m1: UndoManager<Metadata> = UndoManager::new();
             m1.expand_scope(&d1, &txt);
 
-            let txt_clone = txt.clone();
+            let _txt_clone = txt.clone();
             m1.observe_item_added("sub", move |_, e| {
-                let e = e.meta_mut().entry("test".to_string()).or_default();
+                let _e = e.meta_mut().entry("test".to_string()).or_default();
             });
 
             txt.insert(&mut d1.transact_mut(), 0, "c");

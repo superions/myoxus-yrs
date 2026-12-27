@@ -209,9 +209,10 @@ impl<'doc> Future for AcquireTransactionMut<'doc> {
     type Output = TransactionMut<'doc>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        // SAFETY: `AcquireTransactionMut` is `!Unpin`; we project `fut` structurally without
-        // moving it and only clone/take the unpinned `doc` and `origin` fields.
+        // SAFETY: `AcquireTransactionMut` is `!Unpin`; `fut` is structurally pinned and never
+        // moved after pinning, while `doc` and `origin` are not structurally pinned.
         let this = unsafe { self.get_unchecked_mut() };
+        // SAFETY: `this.fut` is structurally pinned to `self`'s pin guarantee.
         let pinned = unsafe { Pin::new_unchecked(&mut this.fut) };
         match pinned.poll(cx) {
             Poll::Ready(store) => {

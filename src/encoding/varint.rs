@@ -26,7 +26,7 @@ impl VarInt for u128 {
         while value >= 0b10000000 {
             let b = ((value & 0b01111111) as u8) | 0b10000000;
             w.write_u8(b);
-            value = value >> 7;
+            value >>= 7;
         }
 
         w.write_u8((value & 0b01111111) as u8)
@@ -187,7 +187,7 @@ fn write_var_u32<W: Write>(mut value: u32, w: &mut W) {
     while value >= 0b10000000 {
         let b = ((value & 0b01111111) as u8) | 0b10000000;
         w.write_u8(b);
-        value = value >> 7;
+        value >>= 7;
     }
 
     w.write_u8((value & 0b01111111) as u8)
@@ -197,7 +197,7 @@ fn write_var_u64<W: Write>(mut value: u64, w: &mut W) {
     while value >= 0b10000000 {
         let b = ((value & 0b01111111) as u8) | 0b10000000;
         w.write_u8(b);
-        value = value >> 7;
+        value >>= 7;
     }
 
     w.write_u8((value & 0b01111111) as u8)

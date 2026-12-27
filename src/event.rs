@@ -50,7 +50,7 @@ pub struct SubdocsEvent {
 }
 
 impl SubdocsEvent {
-    pub(crate) fn new(inner: Box<Subdocs>) -> Self {
+    pub(crate) fn new(inner: Subdocs) -> Self {
         SubdocsEvent {
             added: inner.added,
             removed: inner.removed,

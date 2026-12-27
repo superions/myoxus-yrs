@@ -29,11 +29,11 @@ pub enum Out {
     YXmlText(XmlTextRef),
     /// Subdocument.
     YDoc(Doc),
-    /// Instance of a [WeakRef] or unspecified type (requires manual casting).
+    /// Instance of a `WeakRef` or unspecified type (requires manual casting).
     #[cfg(feature = "weak")]
     YWeakLink(crate::WeakRef<BranchPtr>),
     /// Instance of a shared collection of undefined type. Usually happens when it refers to a root
-    /// type that has not been defined locally. Can also refer to a [WeakRef] if "weak" feature flag
+    /// type that has not been defined locally. Can also refer to a `WeakRef` if "weak" feature flag
     /// was not set.
     UndefinedRef(BranchPtr),
 }
@@ -185,11 +185,7 @@ pub(crate) fn out_as_prelim<T: ReadTxn>(root: &Out, txn: &T) -> In {
             .flat_map(|(k, ptr)| {
                 if ptr.is_deleted() {
                     None
-                } else if let Some(value) = ptr.content.get_last() {
-                    Some((k.clone(), value.to_string(txn)))
-                } else {
-                    None
-                }
+                } else { ptr.content.get_last().map(|value| (k.clone(), value.to_string(txn))) }
             })
             .collect()
     }

@@ -175,7 +175,7 @@ impl Store {
         }
         // Write items with higher client ids first
         // This heavily improves the conflict algorithm.
-        diff.sort_by(|a, b| b.0.cmp(&a.0));
+        diff.sort_by_key(|b| std::cmp::Reverse(b.0));
 
         encoder.write_var(diff.len());
         for (client, clock) in diff {
@@ -222,7 +222,7 @@ impl Store {
 
         // Write items with higher client ids first
         // This heavily improves the conflict algorithm.
-        diff.sort_by(|a, b| b.0.cmp(&a.0));
+        diff.sort_by_key(|b| std::cmp::Reverse(b.0));
 
         encoder.write_var(diff.len());
         for (client, clock) in diff {
@@ -271,7 +271,7 @@ impl Store {
         let mut i = path.iter();
         if let Some(PathSegment::Key(root_name)) = i.next() {
             let mut current = self.get_type(root_name.clone())?;
-            while let Some(segment) = i.next() {
+            for segment in i {
                 match segment {
                     PathSegment::Key(key) => {
                         let child = current.map.get(key)?;
@@ -302,7 +302,7 @@ impl Store {
     /// Returns a block created this way, that represents the boundaries that current [ItemSlice]
     /// was representing.
     pub(crate) fn materialize(&mut self, mut slice: ItemSlice) -> ItemPtr {
-        let id = slice.id().clone();
+        let id = slice.id();
         let blocks = self.blocks.get_client_mut(&id.client).unwrap();
         let mut links = None;
         let item = slice.ptr.deref();
@@ -467,6 +467,7 @@ impl DocStore {
         let mut store = Store::new(&options);
         let options = ArcSwap::new(options.into());
         store.parent = parent;
+        #[cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
         DocStore(Arc::new(StoreInner {
             options,
             store: RwLock::new(store),
@@ -615,22 +616,20 @@ pub struct StoreEvents {
 
 impl StoreEvents {
     pub fn emit_update_v1(&mut self, txn: &TransactionMut) {
-        if self.update_v1_events.has_subscribers() {
-            if !txn.delete_set.is_empty() || txn.after_state() != txn.before_state() {
+        if self.update_v1_events.has_subscribers()
+            && (!txn.delete_set.is_empty() || txn.after_state() != txn.before_state()) {
                 let update = UpdateEvent::new_v1(txn);
                 self.update_v1_events
                     .trigger(|callback| callback(txn, &update));
             }
-        }
     }
 
     pub fn emit_update_v2(&mut self, txn: &TransactionMut) {
-        if self.update_v2_events.has_subscribers() {
-            if !txn.delete_set.is_empty() || txn.after_state() != txn.before_state() {
+        if self.update_v2_events.has_subscribers()
+            && (!txn.delete_set.is_empty() || txn.after_state() != txn.before_state()) {
                 let update = UpdateEvent::new_v2(txn);
                 self.update_v2_events.trigger(|fun| fun(txn, &update));
             }
-        }
     }
 
     pub fn emit_after_transaction(&mut self, txn: &mut TransactionMut) {

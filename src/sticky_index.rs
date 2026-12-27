@@ -64,7 +64,7 @@ impl StickyIndex {
     {
         let branch = branch.as_ref();
         if let Some(ptr) = branch.item {
-            let id = ptr.id().clone();
+            let id = *ptr.id();
             Self::new(IndexScope::Nested(id), assoc)
         } else if let Some(name) = &branch.name {
             Self::new(IndexScope::Root(name.clone()), assoc)
@@ -81,31 +81,19 @@ impl StickyIndex {
     /// Scope refers to root collection.
     #[inline]
     pub fn is_root(&self) -> bool {
-        if let IndexScope::Root(_) = &self.scope {
-            true
-        } else {
-            false
-        }
+        matches!(self.scope, IndexScope::Root(_))
     }
 
     /// Scope refers to nested shared collection.
     #[inline]
     pub fn is_nested(&self) -> bool {
-        if let IndexScope::Nested(_) = &self.scope {
-            true
-        } else {
-            false
-        }
+        matches!(self.scope, IndexScope::Nested(_))
     }
 
     /// Scope refers to a position relative to another block.
     #[inline]
     pub fn is_relative(&self) -> bool {
-        if let IndexScope::Relative(_) = &self.scope {
-            true
-        } else {
-            false
-        }
+        matches!(self.scope, IndexScope::Relative(_))
     }
 
     /// Returns an [ID] of the block position which is used as a reference to keep track the location
@@ -166,7 +154,7 @@ impl StickyIndex {
                 let right = store.follow_redone(right_id);
                 if let Some(right) = right {
                     if let Some(b) = right.ptr.parent.as_branch() {
-                        branch = Some(b.clone());
+                        branch = Some(*b);
                         match b.item {
                             Some(i) if i.is_deleted() => { /* do nothing */ }
                             _ => {
@@ -230,11 +218,7 @@ impl StickyIndex {
             }
         }
 
-        if let Some(ptr) = branch {
-            Some(Offset::new(ptr, index, self.assoc))
-        } else {
-            None
-        }
+        branch.map(|ptr| Offset::new(ptr, index, self.assoc))
     }
 
     pub fn at<T: ReadTxn>(
@@ -268,7 +252,7 @@ impl StickyIndex {
             }
         } else {
             let context = if let Some(ptr) = walker.next_item() {
-                let mut id = ptr.id().clone();
+                let mut id = *ptr.id();
                 // `rel` is expressed in the store encoding, clocks are always UTF-16
                 let encoding = txn.store().offset_kind;
                 id.clock += match (encoding, &ptr.content) {
@@ -291,9 +275,10 @@ impl StickyIndex {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn within_range(&self, ptr: Option<ItemPtr>) -> bool {
         if self.assoc == Assoc::Before {
-            return false;
+            false
         } else if let Some(item) = ptr.as_deref() {
             if let Some(ptr) = item.left {
                 if let Some(pos) = self.id() {
@@ -306,6 +291,7 @@ impl StickyIndex {
         }
     }
 
+    #[cfg_attr(not(feature = "weak"), allow(dead_code))]
     pub(crate) fn get_item<T: ReadTxn>(&self, txn: &T) -> Option<ItemPtr> {
         let branch = match &self.scope {
             IndexScope::Relative(id) => {
@@ -412,7 +398,7 @@ impl<'de> Deserialize<'de> for StickyIndex {
                         }
                         _ => {
                             return Err(serde::de::Error::unknown_field(
-                                &*key,
+                                &key,
                                 &["item", "type", "tname", "assoc"],
                             ));
                         }
@@ -459,7 +445,7 @@ impl std::fmt::Display for StickyIndex {
 }
 
 /// Struct describing context in which [StickyIndex] is placed. For items pointing inside of
-/// the shared typed sequence it's always [StickyIndex::Relative] which refers to a block [ID]
+/// the shared typed sequence it's always [IndexScope::Relative] which refers to a block [ID]
 /// found under corresponding position.
 ///
 /// In case when a containing collection is empty, there's a no block [ID] that can be used as point
@@ -505,7 +491,7 @@ impl Encode for IndexScope {
             }
             IndexScope::Root(type_name) => {
                 encoder.write_var(1);
-                encoder.write_string(&type_name);
+                encoder.write_string(type_name);
             }
         }
     }
@@ -673,17 +659,17 @@ mod test {
 
     fn check_sticky_indexes(doc: &Doc, text: &TextRef) {
         // test if all positions are encoded and restored correctly
-        let mut txn = doc.transact_mut();
+        let txn = doc.transact_mut();
         let len = text.len(&txn);
         for i in 0..=len {
             // for all types of associations..
             for assoc in [Assoc::After, Assoc::Before] {
-                let rel_pos = text.sticky_index(&mut txn, i, assoc).unwrap();
+                let rel_pos = text.sticky_index(&txn, i, assoc).unwrap();
                 let encoded = rel_pos.encode_v1();
                 let decoded = StickyIndex::decode_v1(&encoded).unwrap();
                 let abs_pos = decoded
                     .get_offset(&txn)
-                    .expect(&format!("offset not found for index {} of {}", i, decoded));
+                    .unwrap_or_else(|| panic!("offset not found for index {} of {}", i, decoded));
                 assert_eq!(abs_pos.index, i);
                 assert_eq!(abs_pos.assoc, assoc);
             }
@@ -770,8 +756,8 @@ mod test {
         txt.insert(&mut txn, 0, "2");
         txt.insert(&mut txn, 0, "1");
 
-        let rpos_right = txt.sticky_index(&mut txn, 1, Assoc::After).unwrap();
-        let rpos_left = txt.sticky_index(&mut txn, 1, Assoc::Before).unwrap();
+        let rpos_right = txt.sticky_index(&txn, 1, Assoc::After).unwrap();
+        let rpos_left = txt.sticky_index(&txn, 1, Assoc::Before).unwrap();
 
         txt.insert(&mut txn, 1, "x");
 
@@ -897,8 +883,8 @@ mod test {
         text.insert(&mut txn, 9, "!"); // a second item after the first
         let s = text.get_string(&txn);
 
-        let mut sticky_index_roundtrip = |i: u32, assoc: Assoc| {
-            text.sticky_index(&mut txn, i, assoc)
+        let sticky_index_roundtrip = |i: u32, assoc: Assoc| {
+            text.sticky_index(&txn, i, assoc)
                 .and_then(|pos| pos.get_offset(&txn))
                 .map(|offset| offset.index)
         };

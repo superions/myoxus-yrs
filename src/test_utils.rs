@@ -1,4 +1,5 @@
 #![allow(dead_code)]
+#![cfg_attr(not(feature = "sync"), allow(clippy::arc_with_non_send_sync))]
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -168,7 +169,7 @@ impl TestConnector {
         }
     }
 
-    fn broadcast(inner: &mut Inner, sender: ClientID, payload: &Vec<u8>) {
+    fn broadcast(inner: &mut Inner, sender: ClientID, payload: &[u8]) {
         let online: Vec<_> = inner
             .online
             .iter()
@@ -176,7 +177,7 @@ impl TestConnector {
             .collect();
         for idx in online {
             let peer = &mut inner.peers[idx];
-            peer.receive(sender, payload.clone());
+            peer.receive(sender, payload.to_vec());
         }
     }
 
@@ -200,7 +201,7 @@ impl TestConnector {
     /// Also initiate sync with all clients.
     pub fn connect(&self, client_id: ClientID) {
         let mut inner = self.0.lock().unwrap();
-        Self::connect_inner(&mut *inner, client_id);
+        Self::connect_inner(&mut inner, client_id);
     }
 
     fn connect_inner(inner: &mut Inner, client_id: ClientID) {
@@ -214,7 +215,7 @@ impl TestConnector {
             let sender = &inner.peers[client_idx];
             let mut sender = sender.state();
             let mut encoder = EncoderV1::new();
-            Self::write_step1(&mut *sender, &mut encoder);
+            Self::write_step1(&mut sender, &mut encoder);
             encoder.to_vec()
         };
         Self::broadcast(inner, client_id, &payload);
@@ -235,7 +236,7 @@ impl TestConnector {
                 let peer = &inner.peers[idx];
                 let mut peer = peer.state();
                 let mut encoder = EncoderV1::new();
-                Self::write_step1(&mut *peer, &mut encoder);
+                Self::write_step1(&mut peer, &mut encoder);
                 encoder.to_vec()
             };
 
@@ -282,7 +283,7 @@ impl TestConnector {
     /// it returns false. true otherwise.
     pub fn flush_random(&self) -> bool {
         let mut inner = self.0.lock().unwrap();
-        Self::flush_random_inner(&mut *inner)
+        Self::flush_random_inner(&mut inner)
     }
 
     fn flush_random_inner(inner: &mut Inner) -> bool {
@@ -324,19 +325,19 @@ impl TestConnector {
                 if conn.receiving.is_empty() {
                     vec![]
                 } else {
-                    conn.receiving
-                        .iter()
-                        .map(|(key, _)| (receiver_idx, *inner.all.get(key).unwrap()))
+                    conn.receiving.keys().map(|key| (receiver_idx, *inner.all.get(key).unwrap()))
                         .collect()
                 }
             })
             .collect();
         let (receiver_idx, sender_idx) = inner.rng.choice(pairs)?;
-        unsafe {
-            let ptr = inner.peers.as_ptr() as *mut TestPeer;
-            let receiver = ptr.offset(receiver_idx as isize);
-            let sender = ptr.offset(sender_idx as isize);
-            Some((receiver.as_mut().unwrap(), sender.as_mut().unwrap()))
+        assert_ne!(receiver_idx, sender_idx);
+        if receiver_idx < sender_idx {
+            let (left, right) = inner.peers.split_at_mut(sender_idx);
+            Some((&mut left[receiver_idx], &mut right[0]))
+        } else {
+            let (left, right) = inner.peers.split_at_mut(receiver_idx);
+            Some((&mut right[0], &mut left[sender_idx]))
         }
     }
 
@@ -346,7 +347,7 @@ impl TestConnector {
             let mut inner = self.0.lock().unwrap();
             let keys: Vec<_> = inner.online.keys().cloned().collect();
             let rng = &mut inner.rng;
-            rng.choice(keys).clone()
+            rng.choice(keys)
         };
         if let Some(id) = id {
             self.disconnect(id);
@@ -381,9 +382,9 @@ impl TestConnector {
         let msg_type = decoder.read_var().unwrap();
         let mut peer = peer.state();
         match msg_type {
-            MSG_SYNC_STEP_1 => Self::read_sync_step1(&mut *peer, decoder, encoder),
-            MSG_SYNC_STEP_2 => Self::read_sync_step2(&mut *peer, decoder),
-            MSG_SYNC_UPDATE => Self::read_update(&mut *peer, decoder),
+            MSG_SYNC_STEP_1 => Self::read_sync_step1(&mut peer, decoder, encoder),
+            MSG_SYNC_STEP_2 => Self::read_sync_step2(&mut peer, decoder),
+            MSG_SYNC_UPDATE => Self::read_update(&mut peer, decoder),
             other => panic!(
                 "Unknown message type: {} to {}",
                 other,
@@ -470,7 +471,7 @@ impl TestConnector {
         }
     }
 
-    pub fn peers(&self) -> Peers {
+    pub fn peers(&self) -> Peers<'_> {
         let inner = self.0.lock().unwrap();
         Peers::new(inner)
     }
@@ -560,7 +561,7 @@ impl TestPeer {
         }
     }
 
-    fn state(&self) -> MutexGuard<TestPeerState> {
+    fn state(&self) -> MutexGuard<'_, TestPeerState> {
         self.state.lock().unwrap()
     }
 
@@ -625,13 +626,13 @@ impl RngExt for Rng {
 }
 
 pub(crate) struct Blocks<'a> {
-    current_client: std::vec::IntoIter<(&'a ClientID, &'a VecDeque<Block>)>,
-    current_block: Option<std::collections::vec_deque::Iter<'a, Block>>,
+    current_client: std::vec::IntoIter<(&'a ClientID, &'a VecDeque<crate::update::WireBlock>)>,
+    current_block: Option<std::collections::vec_deque::Iter<'a, crate::update::WireBlock>>,
 }
 
 impl<'a> Blocks<'a> {
     pub fn new(update: &'a BlockSet) -> Self {
-        let mut client_blocks: Vec<(&'a ClientID, &'a VecDeque<Block>)> =
+        let mut client_blocks: Vec<(&'a ClientID, &'a VecDeque<crate::update::WireBlock>)> =
             update.clients.iter().collect();
         // sorting to return higher client ids first
         client_blocks.sort_by(|a, b| b.0.cmp(a.0));
@@ -646,7 +647,7 @@ impl<'a> Blocks<'a> {
 }
 
 impl<'a> Iterator for Blocks<'a> {
-    type Item = &'a Block;
+    type Item = &'a crate::update::WireBlock;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(blocks) = self.current_block.as_mut() {
@@ -665,15 +666,15 @@ impl<'a> Iterator for Blocks<'a> {
     }
 }
 
-impl Into<Store> for Update {
-    fn into(self) -> Store {
+impl From<Update> for Store {
+    fn from(val: Update) -> Self {
         use crate::doc::Options;
 
         let mut store = Store::new(&Options::with_client_id(ClientID::new(0)));
-        for (_, vec) in self.blocks.clients {
+        for (_, vec) in val.blocks.clients {
             for block in vec {
-                if let Block::Item(block) = block {
-                    store.blocks.push(Block::Item(block));
+                if let crate::update::WireBlock::Item(block) = block {
+                    store.blocks.push(Block::Item(block.into_live_item()));
                 } else {
                     panic!("Cannot convert Update into block store - Skip block detected");
                 }
