@@ -2247,6 +2247,23 @@ mod test {
     }
 
     #[test]
+    fn skip_block_v2_roundtrip() {
+        use crate::updates::decoder::{DecodeLimits, DecoderV2};
+        use crate::updates::encoder::{Encoder, EncoderV2};
+
+        let id = ID::new(ClientID::new(1), 5);
+        let skip = WireBlock::Skip(BlockRange::new(id, 3));
+        let mut encoder = EncoderV2::new();
+        skip.encode_with_offset(&mut encoder, 0);
+        let bytes = encoder.to_vec();
+        let mut decoder = DecoderV2::new(Cursor::new(&bytes)).unwrap();
+        assert_eq!(
+            Update::decode_block(id, &mut decoder, &DecodeLimits::default()).unwrap(),
+            Some(skip)
+        );
+    }
+
+    #[test]
     fn pending_update_check() {
         let update = update_with_skips();
         let expected = update.encode_v1();
