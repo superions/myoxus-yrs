@@ -131,17 +131,16 @@ impl Store {
     ) -> BranchPtr {
         let key = key.into();
         match self.types.entry(key.clone()) {
-            Entry::Occupied(e) => {
-                let mut branch = BranchPtr::from(e.get());
+            Entry::Occupied(mut e) => {
+                let mut branch = BranchPtr::from(e.get_mut());
                 branch.repair_type_ref(type_ref);
                 branch
             }
             Entry::Vacant(e) => {
                 let mut branch = Branch::new(type_ref);
-                let mut branch_ref = BranchPtr::from(&mut branch);
-                branch_ref.name = Some(key);
-                e.insert(branch);
-                branch_ref
+                branch.name = Some(key);
+                let inserted = e.insert(branch);
+                BranchPtr::from(inserted)
             }
         }
     }

@@ -38,7 +38,9 @@ impl GCCollector {
                     let mut start = delete_item.start;
                     if let Some(mut i) = blocks.find_index(start) {
                         while i < blocks.len() {
-                            let mut block = unsafe { blocks.get(i).unwrap_unchecked() };
+                            let Some(mut block) = blocks.get(i) else {
+                                break;
+                            };
                             let block = block.as_mut();
                             let len = block.len();
                             let Some(next_start) = start.checked_add(len) else {
@@ -92,7 +94,10 @@ impl GCCollector {
             let client = txn.store.blocks.get_client_blocks_mut(client_id);
             for clock in clocks {
                 if let Some(index) = client.find_index(clock) {
-                    let block = unsafe { client.get(index).unwrap_unchecked() }.as_mut();
+                    let Some(mut block_ref) = client.get(index) else {
+                        continue;
+                    };
+                    let block = block_ref.as_mut();
                     if let Block::Item(item) = block {
                         if item.is_deleted() {
                             let gc = Block::GC(item.block_range());

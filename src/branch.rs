@@ -100,7 +100,7 @@ impl DerefMut for BranchPtr {
 
 impl<'a> From<&'a mut Box<Branch>> for BranchPtr {
     fn from(branch: &'a mut Box<Branch>) -> Self {
-        let ptr = NonNull::from(branch.as_ref());
+        let ptr = NonNull::from(branch.as_mut());
         BranchPtr(ptr)
     }
 }
@@ -499,7 +499,7 @@ impl Branch {
     }
 
     #[cfg(feature = "sync")]
-    pub fn observe<F>(&mut self, key: Origin, f: F)
+    pub fn observe<F>(&self, key: Origin, f: F)
     where
         F: FnMut(&TransactionMut, &Event) + Send + Sync + 'static,
     {
@@ -507,19 +507,19 @@ impl Branch {
     }
 
     #[cfg(not(feature = "sync"))]
-    pub fn observe<F>(&mut self, key: Origin, f: F)
+    pub fn observe<F>(&self, key: Origin, f: F)
     where
         F: FnMut(&TransactionMut, &Event) + 'static,
     {
         self.observers.subscribe(key, Box::new(f))
     }
 
-    pub fn unobserve(&mut self, key: &Origin) -> bool {
+    pub fn unobserve(&self, key: &Origin) -> bool {
         self.observers.unsubscribe(key)
     }
 
     #[cfg(feature = "sync")]
-    pub fn observe_deep<F>(&mut self, key: Origin, f: F)
+    pub fn observe_deep<F>(&self, key: Origin, f: F)
     where
         F: FnMut(&TransactionMut, &Events) + Send + Sync + 'static,
     {
@@ -527,14 +527,14 @@ impl Branch {
     }
 
     #[cfg(not(feature = "sync"))]
-    pub fn observe_deep<F>(&mut self, key: Origin, f: F)
+    pub fn observe_deep<F>(&self, key: Origin, f: F)
     where
         F: FnMut(&TransactionMut, &Events) + 'static,
     {
         self.deep_observers.subscribe(key, Box::new(f))
     }
 
-    pub fn unobserve_deep(&mut self, key: &Origin) -> bool {
+    pub fn unobserve_deep(&self, key: &Origin) -> bool {
         self.deep_observers.unsubscribe(key)
     }
 

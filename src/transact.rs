@@ -189,13 +189,12 @@ pub struct AcquireTransaction<'doc> {
     fut: Read<'doc, Store>,
 }
 
-impl<'doc> Unpin for AcquireTransaction<'doc> {}
-
 impl<'doc> Future for AcquireTransaction<'doc> {
     type Output = Transaction<'doc>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let pinned = unsafe { Pin::new_unchecked(&mut self.fut) };
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `AcquireTransaction` is `!Unpin` and never moves `fut` after pinning.
+        let pinned = unsafe { self.map_unchecked_mut(|s| &mut s.fut) };
         pinned.poll(cx).map(Transaction::new)
     }
 }
@@ -206,17 +205,18 @@ pub struct AcquireTransactionMut<'doc> {
     fut: Write<'doc, Store>,
 }
 
-impl<'doc> Unpin for AcquireTransactionMut<'doc> {}
-
 impl<'doc> Future for AcquireTransactionMut<'doc> {
     type Output = TransactionMut<'doc>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let pinned = unsafe { Pin::new_unchecked(&mut self.fut) };
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        // SAFETY: `AcquireTransactionMut` is `!Unpin`; we project `fut` structurally without
+        // moving it and only clone/take the unpinned `doc` and `origin` fields.
+        let this = unsafe { self.get_unchecked_mut() };
+        let pinned = unsafe { Pin::new_unchecked(&mut this.fut) };
         match pinned.poll(cx) {
             Poll::Ready(store) => {
-                let doc = self.doc.clone();
-                let origin = self.origin.take();
+                let doc = this.doc.clone();
+                let origin = this.origin.take();
                 Poll::Ready(TransactionMut::new(doc, store, origin))
             }
             Poll::Pending => Poll::Pending,
@@ -234,7 +234,7 @@ pub enum TransactionAcqError {
     DocumentDropped,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "sync"))]
 mod test {
     use crate::{Doc, GetString, Text, Transact};
     use std::sync::{Arc, Barrier};

@@ -692,7 +692,7 @@ impl<'doc> TransactionMut<'doc> {
                         // We can ignore the case of GC and Delete structs, because we are going to skip them
                         if let Some(mut index) = blocks.find_index(clock) {
                             // We can ignore the case of GC and Delete structs, because we are going to skip them
-                            let mut block = unsafe { blocks.get(index).unwrap_unchecked() };
+                            let mut block = blocks.get(index).unwrap();
                             let block = block.as_mut();
                             // split the first item if necessary
                             if !block.is_deleted() && block.clock_start() < clock {
@@ -710,7 +710,7 @@ impl<'doc> TransactionMut<'doc> {
                             }
 
                             while index < blocks.len() {
-                                let mut block = unsafe { blocks.get(index).unwrap_unchecked() };
+                                let mut block = blocks.get(index).unwrap();
                                 let block = block.as_mut();
                                 index += 1;
                                 if block.clock_start() < clock_end {
@@ -1121,7 +1121,9 @@ impl<'doc> TransactionMut<'doc> {
         // 7. on all affected store.clients props, try to merge
         for (client, ids) in self.insert_set.iter() {
             if let Some(first_clock) = ids.clock_start() {
-                let blocks = unsafe { self.store.blocks.get_client_mut(client).unwrap_unchecked() };
+                let Some(blocks) = self.store.blocks.get_client_mut(client) else {
+                    continue;
+                };
                 // we iterate from right to left so we can safely remove entries
                 let first_change_pos = blocks.find_index(first_clock).unwrap_or_default().max(1);
                 let mut i = blocks.len() - 1;

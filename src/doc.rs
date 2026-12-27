@@ -56,7 +56,9 @@ pub struct Doc {
     pub(crate) store: DocStore,
 }
 
+#[cfg(feature = "sync")]
 unsafe impl Send for Doc {}
+#[cfg(feature = "sync")]
 unsafe impl Sync for Doc {}
 
 impl TryFrom<Out> for Doc {
@@ -122,17 +124,25 @@ impl Doc {
         ptr as *const Doc
     }
 
+    /// Reconstructs a [`Doc`] from a raw pointer previously created by [`Doc::into_raw`].
+    ///
+    /// # Safety
+    ///
+    /// - `ptr` must have been produced by a previous call to [`Doc::into_raw`] on the same
+    ///   version of this crate.
+    /// - Ownership of that raw pointer is consumed; `from_raw` must not be called more than once
+    ///   for the same `into_raw` call (unless the strong count was incremented accordingly).
     #[doc(hidden)]
     pub unsafe fn from_raw(ptr: *const Doc) -> Doc {
         let ptr = ptr as *const StoreInner;
-        let cell = Arc::from_raw(ptr);
+        let cell = unsafe { Arc::from_raw(ptr) };
         Doc {
             store: DocStore(cell),
         }
     }
 
     #[doc(hidden)]
-    pub fn as_raw(self) -> *const Doc {
+    pub fn as_raw(&self) -> *const Doc {
         let ptr = Arc::as_ptr(&self.store.0);
         ptr as *const Doc
     }

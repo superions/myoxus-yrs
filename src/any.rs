@@ -216,14 +216,8 @@ impl Any {
     }
 
     pub fn to_json(&self, buf: &mut String) {
-        use serde::Serialize;
-        use serde_json::Serializer;
-
-        let buf = unsafe { buf.as_mut_vec() };
-        let cursor = std::io::Cursor::new(buf);
-
-        let mut s = Serializer::new(cursor);
-        self.serialize(&mut s).unwrap();
+        let json = serde_json::to_string(self).unwrap();
+        buf.push_str(&json);
     }
 
     /// Returns an iterator over an inner values of an array or a map, current reference represents.

@@ -1,18 +1,17 @@
 use crate::block::ItemPtr;
-use crate::branch::{Branch, BranchPtr};
+use crate::branch::{Branch, BranchID, BranchPtr};
 use crate::id_set::DeleteSet;
 use crate::iter::TxnIterator;
 use crate::slice::BlockSlice;
 use crate::sync::Clock;
 use crate::transaction::Origin;
 use crate::{Doc, IdSet, Observer, Transact, TransactionMut, Uuid, ID};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, Serializer};
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Formatter;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicPtr, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 macro_rules! define_undo_observer {
     (
@@ -27,7 +26,8 @@ macro_rules! define_undo_observer {
             K: Into<Origin>,
             F: $($bound)+ + Send + Sync + 'static,
         {
-            self.inner_mut().$field.subscribe(key.into(), Box::new(f))
+            let observer = { lock_inner(&self.state).$field.clone() };
+            observer.subscribe(key.into(), Box::new(f));
         }
 
         $(#[doc = $doc])*
@@ -37,16 +37,63 @@ macro_rules! define_undo_observer {
             K: Into<Origin>,
             F: $($bound)+ + 'static,
         {
-            self.inner_mut().$field.subscribe(key.into(), Box::new(f))
+            let observer = { lock_inner(&self.state).$field.clone() };
+            observer.subscribe(key.into(), Box::new(f));
         }
 
         pub fn $unobserve<K>(&mut self, key: K) -> bool
         where
             K: Into<Origin>,
         {
-            self.inner_mut().$field.unsubscribe(&key.into())
+            let observer = { lock_inner(&self.state).$field.clone() };
+            observer.unsubscribe(&key.into())
         }
     };
+}
+
+fn lock_inner<M>(state: &Mutex<Inner<M>>) -> MutexGuard<'_, Inner<M>> {
+    state
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Read-only guard providing slice access to an [`UndoManager`]'s undo or redo stack.
+pub struct StackGuard<'a, M> {
+    guard: MutexGuard<'a, Inner<M>>,
+    is_undo: bool,
+}
+
+impl<M> Deref for StackGuard<'_, M> {
+    type Target = [StackItem<M>];
+
+    fn deref(&self) -> &Self::Target {
+        if self.is_undo {
+            &self.guard.undo_stack.0
+        } else {
+            &self.guard.redo_stack.0
+        }
+    }
+}
+
+impl<M> AsRef<[StackItem<M>]> for StackGuard<'_, M> {
+    fn as_ref(&self) -> &[StackItem<M>] {
+        self.deref()
+    }
+}
+
+impl<M: std::fmt::Debug> std::fmt::Debug for StackGuard<'_, M> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Debug::fmt(self.deref(), f)
+    }
+}
+
+impl<M: Serialize> Serialize for StackGuard<'_, M> {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        self.deref().serialize(serializer)
+    }
 }
 
 /// Undo manager is a structure used to perform undo/redo operations over the associated shared
@@ -71,7 +118,7 @@ macro_rules! define_undo_observer {
 /// - [UndoManager::observe_item_popped], which is fired whenever [StackItem] is being from undo
 ///    manager as a result of calling either [UndoManager::undo] or [UndoManager::redo] method.
 pub struct UndoManager<M> {
-    state: Arc<Inner<M>>,
+    state: Arc<Mutex<Inner<M>>>,
 }
 
 #[cfg(feature = "sync")]
@@ -98,17 +145,41 @@ impl<M> Meta for M where M: Default {}
 
 struct Inner<M> {
     docs: HashMap<Arc<str>, Doc>,
-    scope: HashSet<BranchPtr>,
+    scope: HashMap<Uuid, HashSet<BranchID>>,
     options: Options<M>,
     undo_stack: UndoStack<M>,
     redo_stack: UndoStack<M>,
     undoing: bool,
     redoing: bool,
     last_change: u64,
-    observer_added: Observer<UndoFn<M>>,
-    observer_updated: Observer<UndoFn<M>>,
-    observer_popped: Observer<UndoFn<M>>,
-    observer_cleared: Observer<ClearedFn>,
+    observer_added: Arc<Observer<UndoFn<M>>>,
+    observer_updated: Arc<Observer<UndoFn<M>>>,
+    observer_popped: Arc<Observer<UndoFn<M>>>,
+    observer_cleared: Arc<Observer<ClearedFn>>,
+}
+
+struct UndoRedoFlagGuard<'a, M>(&'a Arc<Mutex<Inner<M>>>);
+
+impl<M> Drop for UndoRedoFlagGuard<'_, M> {
+    fn drop(&mut self) {
+        let mut inner = lock_inner(self.0);
+        inner.undoing = false;
+        inner.redoing = false;
+    }
+}
+
+fn is_in_scope(scope: &HashSet<BranchID>, mut ptr: Option<ItemPtr>) -> bool {
+    while let Some(item) = ptr.as_deref() {
+        if let Some(parent) = item.parent.as_branch() {
+            if scope.contains(&parent.id()) {
+                return true;
+            }
+            ptr = parent.item;
+        } else {
+            break;
+        }
+    }
+    false
 }
 
 impl<M> UndoManager<M>
@@ -130,20 +201,20 @@ where
     pub fn with_options(mut options: Options<M>) -> Self {
         let undo_stack = UndoStack(std::mem::take(&mut options.init_undo_stack));
         let redo_stack = UndoStack(std::mem::take(&mut options.init_redo_stack));
-        let state = Arc::new(Inner {
-            scope: HashSet::new(),
+        let state = Arc::new(Mutex::new(Inner {
+            scope: HashMap::new(),
             options,
             undo_stack,
             redo_stack,
             undoing: false,
             redoing: false,
             last_change: 0,
-            observer_added: Observer::new(),
-            observer_updated: Observer::new(),
-            observer_popped: Observer::new(),
-            observer_cleared: Observer::new(),
+            observer_added: Arc::new(Observer::new()),
+            observer_updated: Arc::new(Observer::new()),
+            observer_popped: Arc::new(Observer::new()),
+            observer_cleared: Arc::new(Observer::new()),
             docs: HashMap::new(),
-        });
+        }));
 
         UndoManager { state }
     }
@@ -153,41 +224,50 @@ where
     where
         T: AsRef<Branch>,
     {
-        let origin = Origin::from(Arc::as_ptr(&self.state) as usize);
-        let inner_mut = Arc::get_mut(&mut self.state).unwrap();
-        let ptr1 = AtomicPtr::new(inner_mut as *mut Inner<M>);
-        let ptr2 = AtomicPtr::new(inner_mut as *mut Inner<M>);
+        let origin = self.as_origin();
+        let doc_id = doc.guid();
+        let branch_id = scope.as_ref().id();
 
-        if let Entry::Vacant(e) = inner_mut.docs.entry(doc.guid()) {
-            inner_mut.options.tracked_origins.insert(origin.clone());
+        let need_observe = {
+            let mut guard = lock_inner(&self.state);
+            let inner = &mut *guard;
+            inner
+                .scope
+                .entry(doc_id.clone())
+                .or_default()
+                .insert(branch_id);
+            if let Entry::Vacant(e) = inner.docs.entry(doc_id) {
+                inner.options.tracked_origins.insert(origin.clone());
+                e.insert(doc.clone());
+                true
+            } else {
+                false
+            }
+        };
 
+        if need_observe {
+            let weak_destroy = Arc::downgrade(&self.state);
+            let destroy_origin = origin.clone();
             doc.observe_destroy(origin.clone(), move |txn, _| {
-                let ptr = ptr1.load(Ordering::Acquire);
-                let inner = unsafe { ptr.as_mut().unwrap() };
-                Self::handle_destroy(txn, inner)
+                if let Some(state) = weak_destroy.upgrade() {
+                    Self::handle_destroy(&state, &destroy_origin, txn);
+                }
             })
             .unwrap();
 
+            let weak_after = Arc::downgrade(&self.state);
             doc.observe_after_transaction(origin, move |txn| {
-                let ptr = ptr2.load(Ordering::Acquire);
-                let inner = unsafe { ptr.as_mut().unwrap() };
-                Self::handle_after_transaction(inner, txn);
+                if let Some(state) = weak_after.upgrade() {
+                    Self::handle_after_transaction(&state, txn);
+                }
             })
             .unwrap();
-
-            e.insert(doc.clone());
         }
-        let ptr = BranchPtr::from(scope.as_ref());
-        let inner = Arc::get_mut(&mut self.state).unwrap();
-        inner.scope.insert(ptr);
     }
 
-    pub fn docs(&self) -> impl Iterator<Item = &Doc> {
-        self.state.docs.values()
-    }
-
-    fn inner_mut(&mut self) -> &mut Inner<M> {
-        Arc::get_mut(&mut self.state).unwrap()
+    pub fn docs(&self) -> impl Iterator<Item = Doc> {
+        let docs: Vec<Doc> = lock_inner(&self.state).docs.values().cloned().collect();
+        docs.into_iter()
     }
 
     fn should_skip(inner: &Inner<M>, txn: &TransactionMut) -> bool {
@@ -196,116 +276,146 @@ where
                 return true;
             }
         }
-        !inner
-            .scope
-            .iter()
-            .any(|parent| txn.changed_parent_types.contains(parent))
+        let doc_id = txn.doc().guid();
+        let in_scope = inner.scope.get(&doc_id).is_some_and(|branches| {
+            txn.changed_parent_types
+                .iter()
+                .any(|parent| branches.contains(&parent.id()))
+        });
+        !in_scope
             || !txn
                 .origin()
                 .map(|o| inner.options.tracked_origins.contains(o))
                 .unwrap_or(inner.options.tracked_origins.len() == 1) // tracked origins contain only undo manager itself
     }
 
-    fn handle_after_transaction(inner: &mut Inner<M>, txn: &mut TransactionMut) {
-        if Self::should_skip(inner, txn) {
-            return;
-        }
-        let target = txn.doc().guid();
-        let undoing = inner.undoing;
-        let redoing = inner.redoing;
-        if undoing {
-            inner.last_change = 0; // next undo should not be appended to last stack item
-        } else if !redoing {
-            // neither undoing nor redoing: delete redoStack
-            let scope = &inner.scope;
-            inner.redo_stack.0.retain_mut(|stack_item| {
-                if stack_item.doc != target {
-                    true // retain stack items from other docs
-                } else {
-                    let mut deleted = stack_item.deletions.blocks();
-                    while let Some(slice) = deleted.next(txn) {
-                        if let Some(item) = slice.as_item() {
-                            if scope.iter().any(|b| b.is_parent_of(Some(item))) {
-                                item.keep(false);
+    fn handle_after_transaction(state: &Arc<Mutex<Inner<M>>>, txn: &mut TransactionMut) {
+        let notify = {
+            let mut inner = lock_inner(state);
+            if Self::should_skip(&inner, txn) {
+                return;
+            }
+            let target = txn.doc().guid();
+            let undoing = inner.undoing;
+            let redoing = inner.redoing;
+            if undoing {
+                inner.last_change = 0; // next undo should not be appended to last stack item
+            } else if !redoing {
+                // neither undoing nor redoing: delete redoStack
+                let doc_scope = inner.scope.get(&target).cloned().unwrap_or_default();
+                inner.redo_stack.0.retain_mut(|stack_item| {
+                    if stack_item.doc != target {
+                        true // retain stack items from other docs
+                    } else {
+                        let mut deleted = stack_item.deletions.blocks();
+                        while let Some(slice) = deleted.next(txn) {
+                            if let Some(item) = slice.as_item() {
+                                if is_in_scope(&doc_scope, Some(item)) {
+                                    item.keep(false);
+                                }
                             }
                         }
+                        false
                     }
-                    false
+                });
+            }
+
+            let insertions = txn.insert_set.clone();
+            let now = inner.options.timestamp.now();
+            let doc_scope = inner.scope.get(&target).cloned().unwrap_or_default();
+            let last_change = inner.last_change;
+            let capture_timeout = inner.options.capture_timeout_millis;
+            let stack = if undoing {
+                &mut inner.redo_stack
+            } else {
+                &mut inner.undo_stack
+            };
+            // Does current change and the last one belong to the same doc?
+            let same_doc = match stack.last() {
+                None => false,
+                Some(item) => item.doc == target,
+            };
+            let extend = !undoing
+                && !redoing
+                && same_doc
+                && last_change > 0
+                && now.saturating_sub(last_change) < capture_timeout;
+
+            // should we extend the last stack item or create a new one?
+            if extend {
+                // append change to last stack op
+                let last_op = stack.last_mut().unwrap(); // always true - we checked if stack is empty above
+                last_op.deletions.merge_with(txn.delete_set.clone());
+                last_op.insertions.merge_with(insertions);
+            } else {
+                // create a new stack op
+                let doc = txn.doc().guid();
+                let item = StackItem::new(doc, txn.delete_set.clone(), insertions);
+                stack.push(item);
+            }
+
+            if !undoing && !redoing {
+                inner.last_change = now;
+            }
+            // make sure that deleted structs are not gc'd
+            let ds = txn.delete_set.clone();
+            let mut deleted = ds.blocks();
+            while let Some(slice) = deleted.next(txn) {
+                if let Some(item) = slice.as_item() {
+                    if is_in_scope(&doc_scope, Some(item)) {
+                        item.keep(true);
+                    }
                 }
-            });
-        }
+            }
 
-        let insertions = txn.insert_set.clone();
-        let now = inner.options.timestamp.now();
-        let stack = if undoing {
-            &mut inner.redo_stack
-        } else {
-            &mut inner.undo_stack
+            let observer = if !extend {
+                inner.observer_added.clone()
+            } else {
+                inner.observer_updated.clone()
+            };
+            if observer.has_subscribers() {
+                let stack = if undoing {
+                    &mut inner.redo_stack
+                } else {
+                    &mut inner.undo_stack
+                };
+                let last_op = stack.last_mut().unwrap();
+                let meta = std::mem::take(&mut last_op.meta);
+                let event = if undoing {
+                    Event::redo(meta, txn.origin.clone(), txn.changed_parent_types.clone())
+                } else {
+                    Event::undo(meta, txn.origin.clone(), txn.changed_parent_types.clone())
+                };
+                Some((observer, event, undoing))
+            } else {
+                None
+            }
         };
-        // Does current change and the last one belong to the same doc?
-        let same_doc = match stack.last() {
-            None => false,
-            Some(item) => item.doc == target,
-        };
-        let extend = !undoing
-            && !redoing
-            && same_doc
-            && inner.last_change > 0
-            && now - inner.last_change < inner.options.capture_timeout_millis;
 
-        // should we extend the last stack item or create a new one?
-        if extend {
-            // append change to last stack op
-            let last_op = stack.last_mut().unwrap(); // always true - we checked if stack is empty above
-            last_op.deletions.merge_with(txn.delete_set.clone());
-            last_op.insertions.merge_with(insertions);
-        } else {
-            // create a new stack op
-            let doc = txn.doc().guid();
-            let item = StackItem::new(doc, txn.delete_set.clone(), insertions);
-            stack.push(item);
-        }
-
-        if !undoing && !redoing {
-            inner.last_change = now;
-        }
-        // make sure that deleted structs are not gc'd
-        let ds = txn.delete_set.clone();
-        let mut deleted = ds.blocks();
-        while let Some(slice) = deleted.next(txn) {
-            if let Some(item) = slice.as_item() {
-                if inner.scope.iter().any(|b| b.is_parent_of(Some(item))) {
-                    item.keep(true);
-                }
+        if let Some((observer, mut event, undoing)) = notify {
+            observer.trigger(|fun| fun(txn, &mut event));
+            let mut inner = lock_inner(state);
+            let stack = if undoing {
+                &mut inner.redo_stack
+            } else {
+                &mut inner.undo_stack
+            };
+            if let Some(last_op) = stack.last_mut() {
+                last_op.meta = event.meta;
             }
         }
-
-        let last_op = stack.last_mut().unwrap();
-        let meta = std::mem::take(&mut last_op.meta);
-        let mut event = if undoing {
-            Event::redo(meta, txn.origin.clone(), txn.changed_parent_types.clone())
-        } else {
-            Event::undo(meta, txn.origin.clone(), txn.changed_parent_types.clone())
-        };
-        if !extend {
-            if inner.observer_added.has_subscribers() {
-                inner.observer_added.trigger(|fun| fun(txn, &mut event));
-            }
-        } else {
-            if inner.observer_updated.has_subscribers() {
-                inner.observer_updated.trigger(|fun| fun(txn, &mut event));
-            }
-        }
-        last_op.meta = event.meta;
     }
 
-    fn handle_destroy(txn: &TransactionMut, inner: &mut Inner<M>) {
-        let origin = Origin::from(inner as *mut Inner<M> as usize);
-        // Just remove from tracked origins. The observer subscriptions will be cleaned up
-        // when the Observer itself is dropped (the doc is being destroyed).
-        inner.options.tracked_origins.remove(&origin);
+    fn handle_destroy(state: &Arc<Mutex<Inner<M>>>, origin: &Origin, txn: &TransactionMut) {
+        let mut inner = lock_inner(state);
         let doc_id = txn.doc().guid();
         inner.docs.remove(&doc_id);
+        inner.scope.remove(&doc_id);
+        if inner.docs.is_empty() {
+            // Just remove from tracked origins. The observer subscriptions will be cleaned up
+            // when the Observer itself is dropped (the doc is being destroyed).
+            inner.options.tracked_origins.remove(origin);
+        }
         inner
             .undo_stack
             .0
@@ -349,8 +459,10 @@ where
     where
         O: Into<Origin>,
     {
-        let inner = Arc::get_mut(&mut self.state).unwrap();
-        inner.options.tracked_origins.insert(origin.into());
+        lock_inner(&self.state)
+            .options
+            .tracked_origins
+            .insert(origin.into());
     }
 
     /// Removes an `origin` from the list of origins tracked by a current undo manager.
@@ -358,8 +470,10 @@ where
     where
         O: Into<Origin>,
     {
-        let inner = Arc::get_mut(&mut self.state).unwrap();
-        inner.options.tracked_origins.remove(&origin.into());
+        lock_inner(&self.state)
+            .options
+            .tracked_origins
+            .remove(&origin.into());
     }
 
     /// Clears all [StackItem]s stored within current UndoManager undo AND redo stacks, effectively
@@ -369,68 +483,70 @@ where
     ///
     /// In order to perform its function, this method must guarantee that underlying document store
     /// is not being modified by another running `TransactionMut`. It does so by acquiring
-    /// a read-only transaction itself. If transaction couldn't be acquired (because another
-    /// read-write transaction is in progress), it will hold current thread until, acquisition is
-    /// available.
+    /// a read-write transaction itself. If transaction couldn't be acquired (because another
+    /// transaction is in progress), it will hold current thread until acquisition is available.
     pub fn clear_all(&mut self) {
         self.clear_internal(true, true)
     }
 
     fn clear_internal(&mut self, clear_undo: bool, clear_redo: bool) {
-        let inner = Arc::get_mut(&mut self.state).unwrap();
+        let (undo_items, redo_items, scope, docs, observer_cleared) = {
+            let mut inner = lock_inner(&self.state);
+            let undo_items = if clear_undo {
+                std::mem::take(&mut inner.undo_stack.0)
+            } else {
+                Vec::new()
+            };
+            let redo_items = if clear_redo {
+                std::mem::take(&mut inner.redo_stack.0)
+            } else {
+                Vec::new()
+            };
+            (
+                undo_items,
+                redo_items,
+                inner.scope.clone(),
+                inner.docs.clone(),
+                inner.observer_cleared.clone(),
+            )
+        };
 
-        let undo_cleared =
-            clear_undo && Self::clear_stack(&inner.scope, &inner.docs, &mut inner.undo_stack);
-        let redo_cleared =
-            clear_redo && Self::clear_stack(&inner.scope, &inner.docs, &mut inner.redo_stack);
+        let undo_cleared = clear_undo && Self::clear_stack(&scope, &docs, undo_items);
+        let redo_cleared = clear_redo && Self::clear_stack(&scope, &docs, redo_items);
 
         if undo_cleared || redo_cleared {
             let e = StackClearedEvent::new(undo_cleared, redo_cleared);
-            inner.observer_cleared.trigger(|f| f(&e));
+            observer_cleared.trigger(|f| f(&e));
         }
     }
 
     /// Clears all [StackItem]s stored within current UndoManager undo stack alone, leaving redo
     /// stack untouched.
-    ///
-    /// # Deadlocks
-    ///
-    /// In order to perform its function, this method must guarantee that underlying document store
-    /// is not being modified by another running `TransactionMut`. It does so by acquiring
-    /// a read-only transaction itself. If transaction couldn't be acquired (because another
-    /// read-write transaction is in progress), it will hold current thread until, acquisition is
-    /// available.
     pub fn clear_undo(&mut self) {
         self.clear_internal(true, false)
     }
 
     /// Clears all [StackItem]s stored within current UndoManager redo stack alone, leaving undo
     /// stack untouched.
-    ///
-    /// # Deadlocks
-    ///
-    /// In order to perform its function, this method must guarantee that underlying document store
-    /// is not being modified by another running `TransactionMut`. It does so by acquiring
-    /// a read-only transaction itself. If transaction couldn't be acquired (because another
-    /// read-write transaction is in progress), it will hold current thread until, acquisition is
-    /// available.
     pub fn clear_redo(&mut self) {
         self.clear_internal(false, true)
     }
 
     fn clear_stack(
-        scope: &HashSet<BranchPtr>,
+        scope: &HashMap<Uuid, HashSet<BranchID>>,
         docs: &HashMap<Uuid, Doc>,
-        stack: &mut UndoStack<M>,
+        items: Vec<StackItem<M>>,
     ) -> bool {
-        let len = stack.len();
-        for stack_item in stack.drain(0..len) {
+        let len = items.len();
+        for stack_item in items {
             let mut deleted = stack_item.deletions.blocks();
             if let Some(doc) = docs.get(&stack_item.doc) {
-                let txn = doc.transact();
+                let doc_scope = scope.get(&stack_item.doc);
+                // Mutating `item.keep(false)` requires exclusive write access to the store.
+                let txn = doc.transact_mut();
                 while let Some(slice) = deleted.next(&txn) {
                     if let Some(item) = slice.as_item() {
-                        if scope.iter().any(|b| b.is_parent_of(Some(item))) {
+                        if doc_scope.is_some_and(|branches| is_in_scope(branches, Some(item))) {
                             item.keep(false);
                         }
                     }
@@ -441,7 +557,7 @@ where
     }
 
     pub fn as_origin(&self) -> Origin {
-        let mgr_ptr: *const Inner<M> = &*self.state;
+        let mgr_ptr: *const Mutex<Inner<M>> = Arc::as_ptr(&self.state);
         Origin::from(mgr_ptr as usize)
     }
 
@@ -474,25 +590,30 @@ where
     /// txt.get_string(&doc.transact()); // => "a" (note that only 'b' was removed)
     /// ```
     pub fn reset(&mut self) {
-        let inner = Arc::get_mut(&mut self.state).unwrap();
-        inner.last_change = 0;
+        lock_inner(&self.state).last_change = 0;
     }
 
     /// Are there any undo steps available?
     pub fn can_undo(&self) -> bool {
-        !self.state.undo_stack.is_empty()
+        !lock_inner(&self.state).undo_stack.is_empty()
     }
 
     /// Returns a list of [StackItem]s stored within current undo manager responsible for performing
     /// potential undo operations.
-    pub fn undo_stack(&self) -> &[StackItem<M>] {
-        &self.state.undo_stack.0
+    pub fn undo_stack(&self) -> StackGuard<'_, M> {
+        StackGuard {
+            guard: lock_inner(&self.state),
+            is_undo: true,
+        }
     }
 
     /// Returns a list of [StackItem]s stored within current undo manager responsible for performing
     /// potential redo operations.
-    pub fn redo_stack(&self) -> &[StackItem<M>] {
-        &self.state.redo_stack.0
+    pub fn redo_stack(&self) -> StackGuard<'_, M> {
+        StackGuard {
+            guard: lock_inner(&self.state),
+            is_undo: false,
+        }
     }
 
     /// Undo last action tracked by current undo manager. Actions (a.k.a. [StackItem]s) are groups
@@ -507,10 +628,9 @@ where
     /// no other transaction on that same document can be active while calling this method.
     /// Otherwise, it may cause a deadlock.
     ///
-    /// See also: [UndoManager::try_undo] and [UndoManager::undo_blocking].
+    /// See also: [UndoManager::undo_blocking].
     pub async fn undo(&mut self) -> bool {
-        let inner = self.inner_mut();
-        Self::pop(inner, true).await
+        self.pop(true).await
     }
 
     /// Undo last action tracked by current undo manager. Actions (a.k.a. [StackItem]s) are groups
@@ -525,15 +645,14 @@ where
     /// no other transaction on that same document can be active while calling this method.
     /// Otherwise, it may cause a deadlock.
     ///
-    /// See also: [UndoManager::try_undo] and [UndoManager::undo].
+    /// See also: [UndoManager::undo].
     pub fn undo_blocking(&mut self) -> bool {
-        let inner = self.inner_mut();
-        Self::pop_blocking(inner, true)
+        self.pop_blocking(true)
     }
 
     /// Are there any redo steps available?
     pub fn can_redo(&self) -> bool {
-        !self.state.redo_stack.is_empty()
+        !lock_inner(&self.state).redo_stack.is_empty()
     }
 
     /// Redo'es last action previously undo'ed by current undo manager. Actions
@@ -548,10 +667,9 @@ where
     /// no other transaction on that same document can be active while calling this method.
     /// Otherwise, it may cause a deadlock.
     ///
-    /// See also: [UndoManager::try_redo] and [UndoManager::redo_blocking].
+    /// See also: [UndoManager::redo_blocking].
     pub async fn redo(&mut self) -> bool {
-        let inner = self.inner_mut();
-        Self::pop(inner, false).await
+        self.pop(false).await
     }
 
     /// Redo'es last action previously undo'ed by current undo manager. Actions
@@ -566,143 +684,136 @@ where
     /// no other transaction on that same document can be active while calling this method.
     /// Otherwise, it may cause a deadlock.
     ///
-    /// See also: [UndoManager::try_redo] and [UndoManager::redo_blocking].
+    /// See also: [UndoManager::redo].
     pub fn redo_blocking(&mut self) -> bool {
-        let inner = self.inner_mut();
-        Self::pop_blocking(inner, false)
+        self.pop_blocking(false)
     }
 
-    async fn pop(state: &mut Inner<M>, undoing: bool) -> bool {
-        state.undoing = undoing;
-        state.redoing = !undoing;
-        let origin = Origin::from(state as *mut Inner<M> as usize);
-        let (stack, other) = if undoing {
-            (&mut state.undo_stack, &state.redo_stack)
+    fn pop_next_item(&self, undoing: bool) -> Option<(StackItem<M>, Option<Doc>)> {
+        let mut inner = lock_inner(&self.state);
+        let item = if undoing {
+            inner.undo_stack.pop()
         } else {
-            (&mut state.redo_stack, &state.undo_stack)
-        };
-        let mut changed = false;
-        while let Some(item) = stack.pop() {
-            if let Some(doc) = state.docs.get(&item.doc) {
-                let txn = crate::AsyncTransact::transact_mut_with(doc, origin.clone()).await;
+            inner.redo_stack.pop()
+        }?;
+        let doc = inner.docs.get(&item.doc).cloned();
+        Some((item, doc))
+    }
 
-                if Self::try_process(
-                    item,
-                    txn,
-                    stack,
-                    other,
-                    &state.scope,
-                    &mut state.observer_popped,
-                    undoing,
-                    origin.clone(),
-                ) {
+    async fn pop(&mut self, undoing: bool) -> bool {
+        let origin = self.as_origin();
+        {
+            let mut inner = lock_inner(&self.state);
+            inner.undoing = undoing;
+            inner.redoing = !undoing;
+        }
+        let _flag_guard = UndoRedoFlagGuard(&self.state);
+        let mut changed = false;
+        while let Some((item, doc)) = self.pop_next_item(undoing) {
+            if let Some(doc) = doc {
+                let txn = crate::AsyncTransact::transact_mut_with(&doc, origin.clone()).await;
+                if Self::try_process(&self.state, item, txn, undoing, origin.clone()) {
                     changed = true;
                     break;
                 }
             }
         }
-        state.undoing = false;
-        state.redoing = false;
         changed
     }
 
-    fn pop_blocking(state: &mut Inner<M>, undoing: bool) -> bool {
-        state.undoing = undoing;
-        state.redoing = !undoing;
-        let origin = Origin::from(state as *mut Inner<M> as usize);
-        let (stack, other) = if undoing {
-            (&mut state.undo_stack, &state.redo_stack)
-        } else {
-            (&mut state.redo_stack, &state.undo_stack)
-        };
+    fn pop_blocking(&mut self, undoing: bool) -> bool {
+        let origin = self.as_origin();
+        {
+            let mut inner = lock_inner(&self.state);
+            inner.undoing = undoing;
+            inner.redoing = !undoing;
+        }
+        let _flag_guard = UndoRedoFlagGuard(&self.state);
         let mut changed = false;
-        while let Some(item) = stack.pop() {
-            if let Some(doc) = state.docs.get(&item.doc) {
+        while let Some((item, doc)) = self.pop_next_item(undoing) {
+            if let Some(doc) = doc {
                 let txn = doc.transact_mut_with(origin.clone());
-
-                if Self::try_process(
-                    item,
-                    txn,
-                    stack,
-                    other,
-                    &state.scope,
-                    &mut state.observer_popped,
-                    undoing,
-                    origin.clone(),
-                ) {
+                if Self::try_process(&self.state, item, txn, undoing, origin.clone()) {
                     changed = true;
                     break;
                 }
             }
         }
-        state.undoing = false;
-        state.redoing = false;
         changed
     }
 
     fn try_process(
+        state: &Arc<Mutex<Inner<M>>>,
         item: StackItem<M>,
         mut txn: TransactionMut,
-        stack: &mut UndoStack<M>,
-        other: &UndoStack<M>,
-        scope: &HashSet<BranchPtr>,
-        observer_popped: &mut Observer<UndoFn<M>>,
         undoing: bool,
         origin: Origin,
     ) -> bool {
-        let mut to_redo = HashSet::<ItemPtr>::new();
-        let mut to_delete = Vec::<ItemPtr>::new();
-        let mut change_performed = false;
+        let (change_performed, observer_popped) = {
+            let inner = lock_inner(state);
+            let (stack, other) = if undoing {
+                (&inner.undo_stack, &inner.redo_stack)
+            } else {
+                (&inner.redo_stack, &inner.undo_stack)
+            };
+            let empty_scope = HashSet::new();
+            let scope = inner.scope.get(&item.doc).unwrap_or(&empty_scope);
 
-        let deleted: Vec<_> = item.insertions.blocks().collect(&txn);
-        for slice in deleted {
-            if let BlockSlice::Item(slice) = slice {
-                let mut item = txn.store.materialize(slice);
-                if item.redone.is_some() {
-                    let slice = match txn.store_mut().follow_redone(item.id()) {
-                        Some(slice) => slice,
-                        None => return false,
-                    };
-                    item = txn.store.materialize(slice);
-                }
+            let mut to_redo = HashSet::<ItemPtr>::new();
+            let mut to_delete = Vec::<ItemPtr>::new();
+            let mut change_performed = false;
 
-                if !item.is_deleted() && scope.iter().any(|b| b.is_parent_of(Some(item))) {
-                    to_delete.push(item);
-                }
-            }
-        }
+            let deleted: Vec<_> = item.insertions.blocks().collect(&txn);
+            for slice in deleted {
+                if let BlockSlice::Item(slice) = slice {
+                    let mut target = txn.store.materialize(slice);
+                    if target.redone.is_some() {
+                        let slice = match txn.store_mut().follow_redone(target.id()) {
+                            Some(slice) => slice,
+                            None => return false,
+                        };
+                        target = txn.store.materialize(slice);
+                    }
 
-        let mut deleted = item.deletions.blocks();
-        while let Some(slice) = deleted.next(&txn) {
-            if let BlockSlice::Item(slice) = slice {
-                let ptr = txn.store.materialize(slice);
-                if scope.iter().any(|b| b.is_parent_of(Some(ptr)))
-                    && !item.insertions.contains(ptr.id())
-                // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
-                {
-                    to_redo.insert(ptr);
+                    if !target.is_deleted() && is_in_scope(scope, Some(target)) {
+                        to_delete.push(target);
+                    }
                 }
             }
-        }
 
-        for &ptr in to_redo.iter() {
-            let mut ptr = ptr;
-            change_performed |= ptr
-                .redo(&mut txn, &to_redo, &item.insertions, stack, other)
-                .is_some();
-        }
+            let mut deleted = item.deletions.blocks();
+            while let Some(slice) = deleted.next(&txn) {
+                if let BlockSlice::Item(slice) = slice {
+                    let ptr = txn.store.materialize(slice);
+                    if is_in_scope(scope, Some(ptr)) && !item.insertions.contains(ptr.id())
+                    // Never redo structs in stackItem.insertions because they were created and deleted in the same capture interval.
+                    {
+                        to_redo.insert(ptr);
+                    }
+                }
+            }
 
-        // We want to delete in reverse order so that children are deleted before
-        // parents, so we have more information available when items are filtered.
-        for &item in to_delete.iter().rev() {
-            // if self.options.delete_filter(item) {
-            txn.delete(item);
-            change_performed = true;
-        }
+            for &ptr in to_redo.iter() {
+                let mut ptr = ptr;
+                change_performed |= ptr
+                    .redo(&mut txn, &to_redo, &item.insertions, stack, other)
+                    .is_some();
+            }
 
+            // We want to delete in reverse order so that children are deleted before
+            // parents, so we have more information available when items are filtered.
+            for &target in to_delete.iter().rev() {
+                txn.delete(target);
+                change_performed = true;
+            }
+
+            (change_performed, inner.observer_popped.clone())
+        };
+
+        // Commit outside the UndoManager mutex so the after_transaction observer can acquire it
+        // without deadlocking.
         txn.commit();
         if change_performed {
-            txn.commit();
             let mut e = if undoing {
                 Event::undo(item.meta, Some(origin), txn.changed_parent_types.clone())
             } else {
@@ -721,7 +832,7 @@ where
 impl<M: std::fmt::Debug> std::fmt::Debug for UndoManager<M> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         let mut s = f.debug_struct("UndoManager");
-        let state = &self.state;
+        let state = lock_inner(&self.state);
         s.field("scope", &state.scope);
         s.field("tracked_origins", &state.options.tracked_origins);
         if !state.undo_stack.is_empty() {
@@ -737,9 +848,15 @@ impl<M: std::fmt::Debug> std::fmt::Debug for UndoManager<M> {
 impl<M> Drop for UndoManager<M> {
     fn drop(&mut self) {
         let origin = Origin::from(Arc::as_ptr(&self.state) as usize);
-        for doc in self.state.docs.values() {
-            doc.unobserve_destroy(origin.clone()).unwrap();
-            doc.unobserve_after_transaction(origin.clone()).unwrap();
+        let docs: Vec<Doc> = {
+            let mut inner = lock_inner(&self.state);
+            inner.docs.drain().map(|(_, doc)| doc).collect()
+        };
+        for doc in docs {
+            // Best-effort unsubscription. Never panic in Drop if a transaction is active;
+            // registered observers hold only a Weak reference and become inert once dropped.
+            let _ = doc.unobserve_destroy(origin.clone());
+            let _ = doc.unobserve_after_transaction(origin.clone());
         }
     }
 }
@@ -1407,8 +1524,8 @@ mod test {
             m1.redo_blocking();
             assert_eq!(txt.get_string(&d1.transact()), "abc");
 
-            let undo_stack_json = serde_json::to_string(m1.undo_stack()).unwrap();
-            let redo_stack_json = serde_json::to_string(m1.redo_stack()).unwrap();
+            let undo_stack_json = serde_json::to_string(&*m1.undo_stack()).unwrap();
+            let redo_stack_json = serde_json::to_string(&*m1.redo_stack()).unwrap();
             let doc_state = d1.transact().encode_diff_v1(&StateVector::default());
             (undo_stack_json, redo_stack_json, doc_state)
         };

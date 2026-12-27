@@ -132,8 +132,8 @@ impl ClientBlockList {
 
         for right_index in indices_range.rev() {
             let (l, r) = self.inner.split_at_mut(right_index);
-            let left = unsafe { &mut *l[l.len() - 1].get() };
-            let right = unsafe { &mut *r[0].get() };
+            let left = l[l.len() - 1].get_mut();
+            let right = r[0].get_mut();
 
             match (left, right) {
                 (Block::GC(_), Block::GC(_)) => {
@@ -186,8 +186,8 @@ impl ClientBlockList {
             let (left_slice, right_slice) = self.inner.split_at_mut(end_idx);
 
             // The start_idx - 1 element is the one want to squash into.
-            let left = unsafe { &mut *left_slice[start_idx - 1].get() };
-            let right = unsafe { &*right_slice[0].get() };
+            let left = left_slice[start_idx - 1].get_mut();
+            let right = &*right_slice[0].get_mut();
 
             match (left, right) {
                 (Block::GC(left), Block::GC(right)) => {
@@ -220,10 +220,11 @@ impl ClientBlockList {
     /// later on rewire left/right neighbor changes that may have occurred as a result of squashing
     /// and block removal.
     pub(crate) fn squash_left(&mut self, pos: usize) -> usize {
-        let mut right = unsafe { &mut *self.inner[pos].get() };
         let mut i = pos;
         while i > 0 {
-            let left = unsafe { &mut *self.inner[i - 1].get() };
+            let (left_slice, right_slice) = self.inner.split_at_mut(i);
+            let left = left_slice[i - 1].get_mut();
+            let right = right_slice[0].get_mut();
             if left.is_deleted() == right.is_deleted()
                 && left.same_type(right)
                 && left.try_squash(right)
@@ -232,9 +233,10 @@ impl ClientBlockList {
                 if let Block::Item(right) = right {
                     if let Some(parent_sub) = &right.parent_sub {
                         if let Some(mut parent) = right.parent.as_branch().copied() {
-                            let e = parent.map.get_mut(parent_sub).unwrap();
-                            if &**e == &**right {
-                                *e = left.as_item().unwrap(); // already confirmed they're the same_type
+                            if let Some(e) = parent.map.get_mut(parent_sub) {
+                                if &**e == &**right {
+                                    *e = left.as_item().unwrap(); // already confirmed they're the same_type
+                                }
                             }
                         }
                     }
@@ -244,7 +246,6 @@ impl ClientBlockList {
             }
 
             i -= 1;
-            right = left;
         }
 
         let merged = pos - i;
@@ -445,9 +446,9 @@ impl BlockStore {
     }
 
     pub(crate) fn get_item(&self, id: &ID) -> Option<ItemPtr> {
-        let mut cell = self.get_block(id)?;
-        let item = cell.as_item_mut()?;
-        Some(ItemPtr::from(&*item))
+        let cell = self.get_block(id)?;
+        let item = cell.as_item()?;
+        Some(ItemPtr::from(item))
     }
 
     /// Returns a block slice that represents a range of data within a particular block containing

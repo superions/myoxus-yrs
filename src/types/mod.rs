@@ -302,16 +302,14 @@ pub trait Observable: AsRef<Branch> {
         F: FnMut(&TransactionMut, &Self::Event) + Send + Sync + 'static,
         Event: AsRef<Self::Event>,
     {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.observe(key.into(), move |txn, e| {
+        self.as_ref().observe(key.into(), move |txn, e| {
             let mapped_event = e.as_ref();
             f(txn, mapped_event)
         })
     }
 
     fn unobserve<K: Into<Origin>>(&self, key: K) -> bool {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.unobserve(&key.into())
+        self.as_ref().unobserve(&key.into())
     }
 }
 
@@ -325,16 +323,14 @@ pub trait Observable: AsRef<Branch> {
         F: FnMut(&TransactionMut, &Self::Event) + 'static,
         Event: AsRef<Self::Event>,
     {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.observe(key.into(), move |txn, e| {
+        self.as_ref().observe(key.into(), move |txn, e| {
             let mapped_event = e.as_ref();
             f(txn, mapped_event)
         })
     }
 
     fn unobserve<K: Into<Origin>>(&self, key: K) -> bool {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.unobserve(&key.into())
+        self.as_ref().unobserve(&key.into())
     }
 }
 
@@ -401,13 +397,11 @@ pub trait DeepObservable: AsRef<Branch> {
         K: Into<Origin>,
         F: FnMut(&TransactionMut, &Events) + Send + Sync + 'static,
     {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.observe_deep(key.into(), f)
+        self.as_ref().observe_deep(key.into(), f)
     }
 
     fn unobserve_deep<K: Into<Origin>>(&self, key: K) -> bool {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.unobserve_deep(&key.into())
+        self.as_ref().unobserve_deep(&key.into())
     }
 }
 
@@ -418,13 +412,11 @@ pub trait DeepObservable: AsRef<Branch> {
         K: Into<Origin>,
         F: FnMut(&TransactionMut, &Events) + 'static,
     {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.observe_deep(key.into(), f)
+        self.as_ref().observe_deep(key.into(), f)
     }
 
     fn unobserve_deep<K: Into<Origin>>(&self, key: K) -> bool {
-        let mut branch = BranchPtr::from(self.as_ref());
-        branch.unobserve_deep(&key.into())
+        self.as_ref().unobserve_deep(&key.into())
     }
 }
 
