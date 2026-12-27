@@ -130,6 +130,10 @@ impl ClientBlockList {
     /// # Panics
     /// * Panics if `indices_range.start()` is greater than `indices_range.end()`.
     ///
+    /// Commits use [Self::squash_deleted_ranges], which does the same for every deleted range of
+    /// a transaction and removes the squashed blocks once. This one is kept for tests, which
+    /// compare the two.
+    #[cfg(test)]
     pub(crate) fn squash_left_range_compaction(&mut self, indices_range: RangeInclusive<usize>) {
         assert!(indices_range.start() <= indices_range.end());
         if self.inner.len() < 2 || *indices_range.end() == 0 {
@@ -241,6 +245,189 @@ impl ClientBlockList {
             // Finally, remove the BlockCells in bulk.
             self.inner.drain(start_idx..=end_idx);
         }
+    }
+
+    /// Squashes the blocks around each of a transaction's deleted clock `ranges` of this client
+    /// into their left neighbours, and removes the squashed blocks from the list in one pass at
+    /// the end.
+    ///
+    /// For each range it squashes exactly what `squash_left_range_compaction` squashes when
+    /// called once per range, from the last range to the first, with the indices computed after
+    /// the previous range's blocks were removed. That removal shifts the rest of the list, so
+    /// doing it per range costs the number of ranges times the length of the list; here each
+    /// range only marks the blocks it squashed, and they are removed together.
+    ///
+    /// A squashed block stays in the list until the end, after the block it was squashed into,
+    /// whose clock range then covers it. Every block squashed so far starts after the end of the
+    /// range being processed. So the block that holds the range's last clock is never one of
+    /// them, the first block after it that is not is the one that holds its next clock, and the
+    /// walk to the left from there meets none of them: the range sees the same blocks, in the
+    /// same order, as the per-range code sees.
+    ///
+    /// `ranges` must be sorted and disjoint, as the ranges of an `IdRange` are, and are given
+    /// from the last to the first.
+    pub(crate) fn squash_deleted_ranges<I>(&mut self, ranges: I)
+    where
+        I: Iterator<Item = Range<u32>>,
+    {
+        if self.inner.len() < 2 {
+            return;
+        }
+        let mut removed: Vec<RangeInclusive<usize>> = Vec::new();
+        let mut pairs: Vec<(usize, usize)> = Vec::new();
+        let mut squash_intervals: Vec<(usize, SquashBlockRange)> = Vec::new();
+        for r in ranges {
+            if r.start >= r.end {
+                continue;
+            }
+            // Start with merging the block next to the last deleted one: the block holding the
+            // range's last clock, and the next one not squashed into it, or itself when there is
+            // none.
+            let last = self.find_index(r.end - 1).unwrap_or_default();
+            let next = self[last]
+                .clock_start()
+                .checked_add(self[last].len())
+                .and_then(|c| self.find_index(c))
+                .unwrap_or(last);
+
+            // Each (left, right) pair to try, from the right, while the right one starts in the
+            // range.
+            pairs.clear();
+            let mut si = next;
+            while si > 0 && self[si].clock_start() >= r.start {
+                let left = if si == next && next > last {
+                    last
+                } else {
+                    si - 1
+                };
+                pairs.push((left, si));
+                si = left;
+            }
+
+            // As in `squash_left_range_compaction`: items are squashed now, consecutive GC
+            // blocks are gathered into one interval, squashed below. Each interval is kept with
+            // the index of the block it is squashed into.
+            squash_intervals.clear();
+            for &(left_index, right_index) in &pairs {
+                if left_index >= right_index {
+                    continue;
+                }
+                let (left_slice, right_slice) = self.inner.split_at_mut(right_index);
+                let left = left_slice[left_index].get_mut();
+                let right = right_slice[0].get_mut();
+                match (left, right) {
+                    (Block::GC(left_gc), Block::GC(right_gc)) => {
+                        // Only merge adjacent GC ranges whose combined length fits in u32.
+                        if left_gc.clock.checked_add(left_gc.len) != Some(right_gc.clock) {
+                            continue;
+                        }
+                        let mut extended = false;
+                        if let Some((into, last_range)) = squash_intervals.last_mut()
+                            && last_range.gc_block
+                            && *into == right_index
+                        {
+                            let end_gc =
+                                match right_slice[last_range.range.end - right_index].get_mut() {
+                                    Block::GC(gc) => *gc,
+                                    _ => unreachable!(),
+                                };
+                            let span = end_gc
+                                .clock
+                                .checked_sub(left_gc.clock)
+                                .and_then(|d| d.checked_add(end_gc.len));
+                            if span.is_some() {
+                                last_range.range.start = right_index;
+                                *into = left_index;
+                                extended = true;
+                            }
+                        }
+                        if !extended {
+                            squash_intervals.push((
+                                left_index,
+                                SquashBlockRange {
+                                    range: right_index..right_index,
+                                    gc_block: true,
+                                },
+                            ));
+                        }
+                    }
+                    (Block::Item(left), Block::Item(right)) => {
+                        let mut left = ItemPtr::from(left);
+                        let right = ItemPtr::from(right);
+                        if left.try_squash(right) {
+                            squash_intervals.push((
+                                left_index,
+                                SquashBlockRange {
+                                    range: right_index..right_index,
+                                    gc_block: false,
+                                },
+                            ));
+                        }
+                    }
+                    _ => { /* cannot squash incompatible types */ }
+                }
+            }
+
+            for (into, squash_range) in &squash_intervals {
+                let start_idx = squash_range.range.start;
+                let end_idx = squash_range.range.end;
+                debug_assert!(*into < start_idx && start_idx <= end_idx);
+
+                let (left_slice, right_slice) = self.inner.split_at_mut(end_idx);
+                let left = left_slice[*into].get_mut();
+                let right = &*right_slice[0].get_mut();
+                match (left, right) {
+                    (Block::GC(left), Block::GC(right)) => {
+                        if let Some(new_len) = right
+                            .clock
+                            .checked_sub(left.clock)
+                            .and_then(|d| d.checked_add(right.len))
+                        {
+                            left.len = new_len;
+                        } else {
+                            continue;
+                        }
+                    }
+                    (Block::Item(left), Block::Item(right)) => {
+                        let left = ItemPtr::from(left);
+                        let right = ItemPtr::from(right.as_ref());
+                        if let Some(key) = right.parent_sub.as_deref()
+                            && let TypePtr::Branch(mut parent) = right.parent
+                            && let Some(e) = parent.map.get_mut(key)
+                            && right == *e
+                        {
+                            *e = left;
+                        }
+                    }
+                    _ => { /* cannot squash incompatible types */ }
+                }
+                removed.push(start_idx..=end_idx);
+            }
+        }
+        self.remove_all(removed);
+    }
+
+    /// Removes the blocks at the given index ranges, which may overlap, in one pass over the
+    /// list from the first of them.
+    fn remove_all(&mut self, mut removed: Vec<RangeInclusive<usize>>) {
+        if removed.is_empty() {
+            return;
+        }
+        removed.sort_unstable_by_key(|r| *r.start());
+        let first = *removed[0].start();
+        let mut write = first;
+        let mut ranges = removed.iter().peekable();
+        let mut removed_to: Option<usize> = None;
+        for read in first..self.inner.len() {
+            while let Some(r) = ranges.next_if(|r| *r.start() <= read) {
+                removed_to = removed_to.max(Some(*r.end()));
+            }
+            if removed_to.is_none_or(|end| read > end) {
+                self.inner.swap(write, read);
+                write += 1;
+            }
+        }
+        self.inner.truncate(write);
     }
 
     /// Attempts to squash block at a given `index` with a corresponding block on its left side.
