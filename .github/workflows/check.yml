@@ -113,6 +113,8 @@ jobs:
             updates::decoder:: \
             --skip id_set::test::deleted_blocks \
             --skip id_set::test::delete_set_encoding_compatibility \
+            --skip id_set::test::compacting_deleted_ranges_in_one_pass_is_the_same_as_one_at_a_time \
+            --skip id_set::test::compacting_any_deleted_ranges_in_one_pass_is_the_same_as_one_at_a_time \
             --skip ids::test::iter_blocks \
             --skip state_vector::test::ordering_one_of \
             --skip updates::decoder::test::decode_v2_malformed_input_never_panics

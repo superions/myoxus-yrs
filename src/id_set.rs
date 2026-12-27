@@ -1492,7 +1492,7 @@ pub(crate) mod test {
     /// the compaction of a later range squashed the next blocks into.
     #[test]
     fn compacting_ranges_of_gc_blocks_in_one_pass_is_the_same_as_one_at_a_time() {
-        const SEEDS: u64 = 3000;
+        const SEEDS: u64 = if cfg!(miri) { 64 } else { 3000 };
         let client = ClientID::new(1);
         let kinds = |blocks: &ClientBlockList| -> Vec<(u32, u32, bool)> {
             blocks
