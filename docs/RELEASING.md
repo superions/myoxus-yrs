@@ -12,7 +12,9 @@ performed by the test workflow.
 
 Published releases:
 - [0.28.4](https://crates.io/crates/myoxus-yrs/0.28.4)
-  (2026-12-27, Yrs 0.28.2, tag `v0.28.4` — digest recorded upon publication).
+  (2026-12-27, Yrs 0.28.2, commit `4c924a6980dfc9ae6c7f444457075138149f3471`,
+  tag `v0.28.4`, SHA-256
+  `5eb15d53b08cd2b7fccf163b101682abf530c34dd7a6f232d91b66c19c164ffc`).
 - [0.28.3](https://crates.io/crates/myoxus-yrs/0.28.3)
   (2026-12-27, Yrs 0.28.2, commit `a9e2380d5b2800a6f33efb0e3ea1a629e85288a3`,
   tag `v0.28.3`, SHA-256
