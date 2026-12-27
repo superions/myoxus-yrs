@@ -451,7 +451,7 @@ impl BlockStore {
 
     pub(crate) fn known_state(&self, ss: &BlockSet) -> IdSet {
         let mut known_state = IdSet::default();
-        for (client, _) in ss.clients.iter() {
+        for client in ss.clients.keys() {
             if let Some(store_structs) = self.clients.get(client) {
                 let last = store_structs.last().unwrap().as_ref();
                 known_state.insert(ID::new(*client, 0), last.next_clock());

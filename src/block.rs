@@ -1288,7 +1288,7 @@ impl ItemPosition {
         if let Some(attrs) = self.current_attrs.as_ref() {
             // if current `attributes` don't confirm the same keys as the formatting wrapping
             // current insert position, they should be unset
-            for (k, _) in attrs.iter() {
+            for k in attrs.keys() {
                 if !attributes.contains_key(k) {
                     attributes.insert(k.clone(), Any::Null);
                 }
@@ -2393,9 +2393,9 @@ impl std::fmt::Display for Item {
             write!(f, ":")?;
         }
         if self.is_deleted() {
-            write!(f, " ~{}~", &self.content)?;
+            write!(f, " ~{}~", self.content)?;
         } else {
-            write!(f, " {}", &self.content)?;
+            write!(f, " {}", self.content)?;
         }
         if self.info.is_linked() {
             write!(f, "|linked")?;

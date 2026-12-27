@@ -671,7 +671,7 @@ impl From<Update> for Store {
         use crate::doc::Options;
 
         let mut store = Store::new(&Options::with_client_id(ClientID::new(0)));
-        for (_, vec) in val.blocks.clients {
+        for vec in val.blocks.clients.into_values() {
             for block in vec {
                 if let crate::update::WireBlock::Item(block) = block {
                     store.blocks.push(Block::Item(block.into_live_item()));

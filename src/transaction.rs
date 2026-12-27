@@ -1206,7 +1206,7 @@ impl<'doc> TransactionMut<'doc> {
                 subdocs.removed
             };
 
-            for (_, subdoc) in removed.iter_mut() {
+            for subdoc in removed.values_mut() {
                 subdoc.destroy(Some(self));
             }
         }

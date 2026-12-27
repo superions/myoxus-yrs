@@ -368,7 +368,7 @@ pub trait Map: AsRef<Branch> + Sized {
 
     /// Clears the contents of current map, effectively removing all of its entries.
     fn clear(&self, txn: &mut TransactionMut) {
-        for (_, ptr) in self.as_ref().map.iter() {
+        for ptr in self.as_ref().map.values() {
             txn.delete(*ptr);
         }
     }

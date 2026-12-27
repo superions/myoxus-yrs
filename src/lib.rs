@@ -736,10 +736,7 @@ pub fn uuid_v4() -> Uuid {
 pub fn uuid_v4_from(value: u128) -> Uuid {
     let uuid = value & 0xFFFFFFFFFFFF4FFFBFFFFFFFFFFFFFFF | 0x40008000000000000000;
     let src = uuid.to_be_bytes();
-    const HEX: [u8; 16] = [
-        b'0', b'1', b'2', b'3', b'4', b'5', b'6', b'7', b'8', b'9', b'a', b'b', b'c', b'd', b'e',
-        b'f',
-    ];
+    const HEX: [u8; 16] = *b"0123456789abcdef";
     let mut dst = [0; 36];
     dst[0] = HEX[(src[0] >> 4) as usize];
     dst[1] = HEX[(src[0] & 0x0f) as usize];
