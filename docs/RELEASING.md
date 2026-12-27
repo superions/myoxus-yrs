@@ -10,6 +10,10 @@ standard SemVer releases while recording the exact upstream Yrs lineage in
 `[package.metadata.myoxus]`. No registry upload is performed by the test workflow.
 
 Published releases:
+- [0.28.3](https://crates.io/crates/myoxus-yrs/0.28.3)
+  (2026-12-27, Yrs 0.28.2, commit `a9e2380d5b2800a6f33efb0e3ea1a629e85288a3`,
+  tag `v0.28.3`, SHA-256
+  `33062b0f09c6fd3016bf285837e5fdfd34cff2a7817c0948d4db44155845f498`).
 - [0.28.2-myoxus.1](https://crates.io/crates/myoxus-yrs/0.28.2-myoxus.1)
   (2026-11-29, Yrs 0.28.2, commit `48df2df57e96656346b96ee139d992fdf49a591d`,
   tag `v0.28.2-myoxus.1`, SHA-256
