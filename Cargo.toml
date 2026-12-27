@@ -5,7 +5,7 @@
 edition = "2024"
 rust-version = "1.95"
 name = "myoxus-yrs"
-version = "0.28.3"
+version = "0.28.4"
 authors = [
     "Kevin Jahns <kevin.jahns@pm.me>",
     "Bartosz Sypytkowski <b.sypytkowski@gmail.com>",
@@ -17,11 +17,19 @@ autobins = false
 autoexamples = false
 autotests = true
 autobenches = false
-description = "Myoxus-maintained Yrs fork with subdocument ownership fixes, selective undo clearing, deterministic object encoding and BigInt preservation"
+description = "Actively maintained, security-hardened Yrs 0.28.x (Yjs v13) LTS fork: memory-safety & DoS hardening, DecodeLimits, Edition 2024, and backported upstream fixes"
 readme = "README.md"
 keywords = [
     "crdt",
     "yrs",
+    "yjs",
+    "collaborative",
+    "sync",
+]
+categories = [
+    "data-structures",
+    "concurrency",
+    "encoding",
 ]
 license = "MIT"
 repository = "https://github.com/superions/myoxus-yrs"

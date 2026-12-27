@@ -1,15 +1,18 @@
 # Releases and crates.io
 
-`myoxus-yrs` version `0.28.3` is the first stable SemVer release of `myoxus-yrs`,
-prepared on top of upstream Yrs 0.28.2 with memory-safety, `unsafe` soundness,
-remote DoS, CRDT/Unicode correctness fixes, `DecodeLimits`, zero-`Doc`
-`Update::summary()`, unconditionally `Send + Sync` `Update`, `Awareness` eviction,
-Rust Edition 2024 (MSRV 1.95), and zero-warning `// SAFETY:` hygiene. Previous
-`-myoxus.1` versions were prereleases; starting with `0.28.3`, `myoxus-yrs` uses
-standard SemVer releases while recording the exact upstream Yrs lineage in
-`[package.metadata.myoxus]`. No registry upload is performed by the test workflow.
+`myoxus-yrs` maintains the hardened Yrs `0.28.x` (Yjs v13) LTS line on top of
+upstream Yrs 0.28.2 with memory-safety, `unsafe` soundness, remote DoS,
+CRDT/Unicode correctness fixes, backported open upstream `0.28.x` PRs,
+`DecodeLimits`, zero-`Doc` `Update::summary()`, unconditionally `Send + Sync`
+`Update`, `Awareness` eviction, Rust Edition 2024 (MSRV 1.95), and zero-warning
+`// SAFETY:` hygiene. Previous `-myoxus.1` versions were prereleases; starting
+with `0.28.3`, `myoxus-yrs` uses standard SemVer releases while recording the
+exact upstream Yrs lineage in `[package.metadata.myoxus]`. No registry upload is
+performed by the test workflow.
 
 Published releases:
+- [0.28.4](https://crates.io/crates/myoxus-yrs/0.28.4)
+  (2026-12-27, Yrs 0.28.2, tag `v0.28.4` — digest recorded upon publication).
 - [0.28.3](https://crates.io/crates/myoxus-yrs/0.28.3)
   (2026-12-27, Yrs 0.28.2, commit `a9e2380d5b2800a6f33efb0e3ea1a629e85288a3`,
   tag `v0.28.3`, SHA-256
@@ -32,7 +35,7 @@ Consumers can use:
 
 ```toml
 [dependencies]
-yrs = { package = "myoxus-yrs", version = "0.28.3" }
+yrs = { package = "myoxus-yrs", version = "0.28.4" }
 ```
 
 GitHub dependencies are already usable without a registry release. crates.io
