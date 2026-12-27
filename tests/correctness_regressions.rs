@@ -104,7 +104,7 @@ fn yrs04_surrogate_pair_split_keeps_utf8_content_len_exact_issue_801() {
 }
 
 #[test]
-fn yrs04_item_slice_encode_clears_has_right_origin_when_right_trimmed() {
+fn yrs04_item_slice_encode_preserves_right_origin_when_right_trimmed() {
     // Create an item with a right_origin by inserting between two existing items, then encode snapshot
     // trimming that item on the right!
     let doc = Doc::with_options(Options {

@@ -196,18 +196,14 @@ impl ItemSlice {
         if origin.is_some() {
             info |= HAS_ORIGIN;
         }
-        if !self.adjacent_right() {
-            info &= !HAS_RIGHT_ORIGIN;
-        }
         let cant_copy_parent_info = info & (HAS_ORIGIN | HAS_RIGHT_ORIGIN) == 0;
         encoder.write_info(info);
         if let Some(origin_id) = origin {
             encoder.write_left_id(&origin_id);
         }
-        if self.adjacent_right()
-            && let Some(right_origin_id) = item.right_origin.as_ref() {
-                encoder.write_right_id(right_origin_id);
-            }
+        if let Some(right_origin_id) = item.right_origin.as_ref() {
+            encoder.write_right_id(right_origin_id);
+        }
         if cant_copy_parent_info {
             match &item.parent {
                 TypePtr::Branch(branch) => {
