@@ -47,33 +47,31 @@ impl ClientBlockList {
     /// Given a block's identifier clock value, return an offset under which this block could be
     /// found using binary search algorithm, or a index under which this block should be inserted.
     pub(crate) fn find_index(&self, clock: u32) -> Option<usize> {
-        let mut left = 0;
-        let mut right = self.inner.len() - 1;
-        let mut block = unsafe { &*self.inner[right].get() };
-        let (mut start, mut end) = block.clock_range();
-        if start == clock {
-            // a common case is to just append a block at the end, so check first if we can do that
-            Some(right)
-        } else if clock > end {
-            None // clock lands past the last block, so no block owns it.
-        } else {
-            let mut mid = ((clock / end) * right as u32) as usize;
-            while left <= right {
-                block = unsafe { &*self.inner[mid].get() };
-                (start, end) = block.clock_range();
-                if start <= clock {
-                    if clock <= end {
-                        return Some(mid);
-                    }
-                    left = mid + 1;
-                } else {
-                    right = mid - 1;
-                }
-                mid = (left + right) / 2;
-            }
-
-            None
+        if self.inner.is_empty() {
+            return None;
         }
+        let last_idx = self.inner.len() - 1;
+        let (last_start, last_end) = unsafe { &*self.inner[last_idx].get() }.clock_range();
+        if clock > last_end {
+            return None;
+        }
+        if clock >= last_start {
+            return Some(last_idx);
+        }
+        let mut left = 0usize;
+        let mut right = last_idx;
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let (start, end) = unsafe { &*self.inner[mid].get() }.clock_range();
+            if clock < start {
+                right = mid;
+            } else if clock > end {
+                left = mid + 1;
+            } else {
+                return Some(mid);
+            }
+        }
+        None
     }
 
     /// Attempts to find a Block which contains given clock sequence number within current block
@@ -128,22 +126,43 @@ impl ClientBlockList {
     ///
     pub(crate) fn squash_left_range_compaction(&mut self, indices_range: RangeInclusive<usize>) {
         assert!(indices_range.start() <= indices_range.end());
+        if self.inner.len() < 2 || *indices_range.end() == 0 {
+            return;
+        }
+        let start = (*indices_range.start()).max(1);
+        let end = (*indices_range.end()).min(self.inner.len() - 1);
+        if start > end {
+            return;
+        }
         let mut squash_intervals: Vec<SquashBlockRange> = Vec::new();
 
-        for right_index in indices_range.rev() {
+        for right_index in (start..=end).rev() {
             let (l, r) = self.inner.split_at_mut(right_index);
             let left = l[l.len() - 1].get_mut();
             let right = r[0].get_mut();
 
             match (left, right) {
-                (Block::GC(_), Block::GC(_)) => {
+                (Block::GC(left_gc), Block::GC(right_gc)) => {
+                    // Only merge adjacent GC ranges whose combined length fits in u32.
+                    if left_gc.clock.checked_add(left_gc.len) != Some(right_gc.clock) {
+                        continue;
+                    }
                     let mut extended = false;
                     match squash_intervals.last_mut() {
                         Some(last_range) if last_range.gc_block => {
-                            // Extend if consecutive
                             if last_range.range.start - 1 == right_index {
-                                last_range.range.start = right_index;
-                                extended = true;
+                                let end_gc = match r[last_range.range.end - right_index].get_mut() {
+                                    Block::GC(gc) => *gc,
+                                    _ => unreachable!(),
+                                };
+                                let span = end_gc
+                                    .clock
+                                    .checked_sub(left_gc.clock)
+                                    .and_then(|d| d.checked_add(end_gc.len));
+                                if span.is_some() {
+                                    last_range.range.start = right_index;
+                                    extended = true;
+                                }
                             }
                         }
                         _ => {}
@@ -191,7 +210,15 @@ impl ClientBlockList {
 
             match (left, right) {
                 (Block::GC(left), Block::GC(right)) => {
-                    left.len = right.clock - left.clock + right.len;
+                    if let Some(new_len) = right
+                        .clock
+                        .checked_sub(left.clock)
+                        .and_then(|d| d.checked_add(right.len))
+                    {
+                        left.len = new_len;
+                    } else {
+                        continue;
+                    }
                 }
                 (Block::Item(left), Block::Item(right)) => {
                     let left = ItemPtr::from(left);
@@ -278,10 +305,20 @@ impl<'a> Iterator for ClientBlockListIter<'a> {
 /// Block store is a collection of all blocks known to a document owning instance of this type.
 /// Blocks are organized per client ID and contain a resizable list of all blocks inserted by that
 /// client.
-#[derive(Default)]
 pub(crate) struct BlockStore {
     clients: HashMap<ClientID, ClientBlockList, BuildHasherDefault<ClientHasher>>,
     pub(crate) skips: IdSet,
+    pub(crate) offset_kind: OffsetKind,
+}
+
+impl Default for BlockStore {
+    fn default() -> Self {
+        BlockStore {
+            clients: HashMap::default(),
+            skips: IdSet::default(),
+            offset_kind: OffsetKind::Bytes,
+        }
+    }
 }
 
 pub(crate) type Iter<'a> = std::collections::hash_map::Iter<'a, ClientID, ClientBlockList>;
@@ -502,7 +539,7 @@ impl BlockStore {
         let id = block.id().clone();
         let blocks = self.clients.get_mut(&id.client)?;
         let index = blocks.find_index(id.clock)?;
-        let mut right = block.splice(offset, encoding)?;
+        let mut right = block.splice(offset, encoding, self.offset_kind)?;
         let right_ptr = ItemPtr::from(&mut right);
         blocks.insert(index + 1, right.into());
 
@@ -615,7 +652,7 @@ mod test {
 
         {
             let mut txn = doc.transact_mut();
-            let (pending, ds) = dup_update.integrate(&mut txn).unwrap();
+            let (pending, ds, _) = dup_update.integrate(&mut txn).unwrap();
             assert!(pending.is_none());
             assert!(ds.is_none());
         }

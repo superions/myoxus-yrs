@@ -28,9 +28,13 @@ pub enum In {
 impl Prelim for In {
     type Return = Out;
 
-    fn into_content(self, _txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
+    fn into_content(self, txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
         match self {
             In::Any(any) => (ItemContent::Any(vec![any]), None),
+            In::Doc(doc) => {
+                let (content, _) = doc.into_content(txn);
+                (content, None)
+            }
             other => {
                 let type_ref = match &other {
                     In::Text(_) => TypeRef::Text,
@@ -39,7 +43,6 @@ impl Prelim for In {
                     In::XmlElement(v) => TypeRef::XmlElement(v.tag.clone()),
                     In::XmlFragment(_) => TypeRef::XmlFragment,
                     In::XmlText(_) => TypeRef::XmlText,
-                    In::Doc(_) => TypeRef::SubDoc,
                     #[cfg(feature = "weak")]
                     In::WeakLink(v) => TypeRef::WeakLink(v.source().clone()),
                     _ => unreachable!(),

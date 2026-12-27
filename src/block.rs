@@ -363,8 +363,13 @@ impl Block {
                 ItemPtr::from(a).try_squash(ItemPtr::from(b.as_ref()))
             }
             (Block::Skip(a), Block::Skip(b)) | (Block::GC(a), Block::GC(b)) => {
-                a.merge(b);
-                true
+                if a.client == b.client && a.clock.checked_add(a.len) == Some(b.clock) {
+                    if let Some(new_len) = a.len.checked_add(b.len) {
+                        a.len = new_len;
+                        return true;
+                    }
+                }
+                false
             }
             _ => false,
         }
@@ -661,10 +666,36 @@ impl ItemPtr {
         }
     }
 
-    pub(crate) fn splice(&mut self, offset: u32, encoding: OffsetKind) -> Option<Box<Item>> {
+    pub(crate) fn splice(
+        &mut self,
+        offset: u32,
+        encoding: OffsetKind,
+        store_offset_kind: OffsetKind,
+    ) -> Option<Box<Item>> {
         let self_ptr = self.clone();
         let item = self.deref_mut();
+        let track_utf8_delta = store_offset_kind == OffsetKind::Bytes
+            && !item.is_deleted()
+            && item.is_countable()
+            && item.parent_sub.is_none()
+            && matches!(item.content, ItemContent::String(_));
+        let old_utf8_len = if track_utf8_delta {
+            item.content_len(OffsetKind::Bytes)
+        } else {
+            0
+        };
         let mut new = item.split_off(offset, encoding)?;
+        if track_utf8_delta {
+            // Splitting inside a UTF-16 surrogate pair replaces one 4-byte scalar with two
+            // 3-byte U+FFFD replacement chars (+2 UTF-8 bytes); keep parent.content_len exact.
+            let new_utf8_len =
+                item.content_len(OffsetKind::Bytes) + new.content_len(OffsetKind::Bytes);
+            if new_utf8_len != old_utf8_len {
+                if let TypePtr::Branch(mut parent) = item.parent {
+                    parent.content_len = parent.content_len + new_utf8_len - old_utf8_len;
+                }
+            }
+        }
         new.left = Some(self_ptr);
         new.right = item.right.clone();
         let new_ptr = ItemPtr::from(&mut new);
@@ -920,13 +951,13 @@ impl Item {
     /// Neither half is linked to the other, to a neighbour or to its parent's map:
     /// [ItemPtr::splice] does that for an item in a block store.
     pub(crate) fn split_off(&mut self, offset: u32, encoding: OffsetKind) -> Option<Box<Item>> {
-        if offset == 0 {
+        if offset == 0 || offset >= self.len {
             return None;
         }
         let client = self.id.client;
         let clock = self.id.clock;
         let len = self.len;
-        let content = self.content.splice(offset as usize, encoding).unwrap();
+        let content = self.content.splice(offset as usize, encoding)?;
         self.len = offset;
         Some(Box::new(Item {
             id: ID::new(client, clock + offset),
@@ -1683,10 +1714,11 @@ impl SplittableString {
                 // since this offset is used to splitting later on - and we can only split entire
                 // characters - we're computing by characters
                 for c in self.content.chars() {
-                    if remaining == 0 {
+                    let char_len = c.len_utf8() as u32;
+                    if remaining < char_len {
                         break;
                     }
-                    remaining -= c.len_utf8() as u32;
+                    remaining -= char_len;
                     i += c.len_utf16() as u32;
                 }
                 i
@@ -1989,14 +2021,17 @@ impl ItemContent {
     /// Reads all contents stored in this item and returns them. Use [ItemContent::read] if you need
     /// to read only slice of elements from the corresponding item.
     pub fn get_content(&self) -> Vec<Out> {
+        if let ItemContent::String(s) = self {
+            return s
+                .chars()
+                .map(|c| Out::Any(Any::from(c.to_string())))
+                .collect();
+        }
         let len = self.len_utf16() as usize;
         let mut values = vec![Out::default(); len];
         let read = self.read(0, &mut values);
-        if read == len {
-            values
-        } else {
-            Vec::default()
-        }
+        values.truncate(read);
+        values
     }
 
     /// Returns a first value stored in a corresponding item.

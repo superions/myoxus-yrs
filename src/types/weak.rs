@@ -508,10 +508,21 @@ impl LinkSource {
     /// Remove reference to current weak link from all items it quotes.
     pub(crate) fn unlink_all(&self, txn: &mut TransactionMut, branch_ptr: BranchPtr) {
         let item = self.quote_start.get_item(txn);
+        let end = self.quote_end.id();
         let mut i = item.to_iter();
         while let Some(item) = Iterator::next(&mut i) {
+            if let Some(end) = end {
+                if self.quote_end.assoc == Assoc::Before && &item.id == end {
+                    break;
+                }
+            }
             if item.info.is_linked() {
                 txn.unlink(item, branch_ptr);
+            }
+            if let Some(end) = end {
+                if self.quote_end.assoc == Assoc::After && item.contains(end) {
+                    break;
+                }
             }
         }
     }
@@ -744,8 +755,13 @@ pub trait Quotable: AsRef<Branch> + Sized {
         };
 
         let end = if let Some((end_index, assoc_end)) = end {
+            if end_index < start_index {
+                return Err(QuoteError::OutOfBounds);
+            }
             // figure out the last ID
-            remaining = end_index - start_index + remaining;
+            remaining = (end_index - start_index)
+                .checked_add(remaining)
+                .ok_or(QuoteError::OutOfBounds)?;
             while let Some(item) = curr.as_deref() {
                 if !item.is_deleted() && item.is_countable() {
                     let len = item.content_len(encoding);

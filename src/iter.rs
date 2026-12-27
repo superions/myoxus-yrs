@@ -174,12 +174,14 @@ where
                 self.state = RangeIterState::Closed;
                 let mut offset = end.clock - ptr.id().clock;
                 if self.end.assoc == Assoc::Before {
-                    // we need to exclude last element
-                    if offset == start_offset {
+                    // we need to exclude last element (and guard end < start, #781)
+                    if offset <= start_offset {
                         // last slice is empty - has no elements
                         return None;
                     }
                     offset -= 1;
+                } else if offset < start_offset {
+                    return None;
                 }
                 offset
             }
@@ -200,7 +202,7 @@ where
             RangeIterState::Opened => {
                 let mut curr = self.iter.next_back();
                 while let Some(ptr) = curr {
-                    end_offset = ptr.len();
+                    end_offset = ptr.len() - 1;
                     match self.end.id() {
                         None => {
                             self.state = RangeIterState::InRange;
@@ -208,7 +210,16 @@ where
                         }
                         Some(end) if ptr.contains(end) => {
                             self.state = RangeIterState::InRange;
-                            end_offset = end.clock - ptr.id().clock;
+                            let off = end.clock - ptr.id().clock;
+                            if self.end.assoc == Assoc::Before {
+                                if off == 0 {
+                                    self.state = RangeIterState::Closed;
+                                    return None;
+                                }
+                                end_offset = off - 1;
+                            } else {
+                                end_offset = off;
+                            }
                             break;
                         }
                         _ => curr = self.iter.next_back(),
@@ -221,10 +232,17 @@ where
         let start_offset = match self.start.id() {
             Some(start) if ptr.contains(start) => {
                 self.state = RangeIterState::Closed;
-                start.clock - ptr.id().clock
+                let mut off = start.clock - ptr.id().clock;
+                if self.start.assoc == Assoc::After {
+                    off += 1;
+                }
+                off
             }
             _ => 0,
         };
+        if start_offset > end_offset {
+            return None;
+        }
         Some(ItemSlice::new(ptr, start_offset, end_offset))
     }
 }

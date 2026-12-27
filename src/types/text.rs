@@ -630,31 +630,31 @@ where
                                 }
                             }
                         }
-                        if start_offset > 0 {
-                            let slice = &s.as_str()[start_offset as usize..];
-                            self.buf.push_str(slice);
+                        if start_offset >= 0 {
+                            let start_utf16 = start_offset as u32;
                             start_offset = 0;
-                        } else {
-                            match end {
-                                Some(end) if item.contains(end) => {
-                                    // we reached the end or range
-                                    let mut end_offset =
-                                        (item.id.clock + item.len - end.clock - 1) as usize;
-                                    if end_assoc == Assoc::Before {
-                                        end_offset -= 1;
+                            let start_byte = s.from_block_offset(
+                                start_utf16,
+                                crate::doc::OffsetKind::Bytes,
+                            ) as usize;
+                            if let Some(end) = end {
+                                if item.contains(end) {
+                                    let mut end_utf16 = end.clock - item.id.clock;
+                                    if end_assoc == Assoc::After {
+                                        end_utf16 += 1;
                                     }
-                                    let s = s.as_str();
-                                    let slice = &s[..(s.len() + end_offset)];
-                                    self.buf.push_str(slice);
+                                    let end_byte = s.from_block_offset(
+                                        end_utf16,
+                                        crate::doc::OffsetKind::Bytes,
+                                    ) as usize;
+                                    if end_byte > start_byte {
+                                        self.buf.push_str(&s.as_str()[start_byte..end_byte]);
+                                    }
                                     self.pack_str();
                                     break 'LOOP;
                                 }
-                                _ => {
-                                    if start_offset == 0 {
-                                        self.buf.push_str(s.as_str());
-                                    }
-                                }
                             }
+                            self.buf.push_str(&s.as_str()[start_byte..]);
                         }
                     }
                     ItemContent::Type(_) | ItemContent::Embed(_) => {

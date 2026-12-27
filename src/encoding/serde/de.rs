@@ -528,7 +528,7 @@ impl<'de> Deserializer<'de> for AnyDeserializer<'de> {
     {
         match self.value {
             Any::Array(a) => visitor.visit_seq(SeqDeserializer::new(a.iter())),
-            _ => visitor.visit_some(self),
+            _ => Err(Error::type_mismatch::<V::Value>()),
         }
     }
 

@@ -333,7 +333,7 @@ impl StickyIndex {
             Assoc::Before => branch.start,
             // get last item of a branch
             Assoc::After => {
-                let mut item = branch.item?;
+                let mut item = branch.start?;
                 while let Some(right) = item.right {
                     item = right;
                 }

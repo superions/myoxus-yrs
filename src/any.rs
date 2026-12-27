@@ -763,10 +763,10 @@ macro_rules! impl_from_int {
             fn try_from(v: Any) -> Result<Self, Self::Error> {
                 match v {
                     Any::Number(num) => match num.as_i64() {
-                        Some(n) => Ok(n as Self),
+                        Some(n) => <$t>::try_from(n).map_err(|_| v),
                         None => Err(v),
                     },
-                    Any::BigInt(num) => Ok(num as Self),
+                    Any::BigInt(num) => <$t>::try_from(num).map_err(|_| v),
                     other => Err(other),
                 }
             }
@@ -835,8 +835,8 @@ impl TryFrom<Any> for usize {
     fn try_from(v: Any) -> Result<Self, Self::Error> {
         match v {
             Any::Number(num) => match num.as_i64() {
-                Some(n) if n >= 0 => Ok(n as usize),
-                _ => Err(v),
+                Some(n) => usize::try_from(n).map_err(|_| v),
+                None => Err(v),
             },
             Any::BigInt(n) => usize::try_from(n).map_err(|_| v),
             other => Err(other),

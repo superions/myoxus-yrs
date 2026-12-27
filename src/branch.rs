@@ -384,7 +384,7 @@ impl Branch {
                     } else {
                         index
                     };
-                    let right = txn.store.blocks.split_block(item, index, encoding);
+                    let right = txn.store.blocks.split_block(item, index, crate::OffsetKind::Utf16);
                     return (ptr, right);
                 }
                 index -= content_len;
@@ -415,7 +415,8 @@ impl Branch {
                             remaining
                         };
                         remaining = 0;
-                        let new_right = txn.store.blocks.split_block(item, offset, encoding);
+                        let new_right =
+                            txn.store.blocks.split_block(item, offset, crate::OffsetKind::Utf16);
                         (item, new_right)
                     } else {
                         remaining -= content_len;

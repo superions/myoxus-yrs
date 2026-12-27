@@ -44,7 +44,9 @@ impl Serialize for Any {
             }
             Any::Map(entries) => {
                 let mut map = serializer.serialize_map(Some(entries.len()))?;
-                for (key, value) in entries.iter() {
+                let mut sorted: Vec<_> = entries.iter().collect();
+                sorted.sort_unstable_by(|(l, _), (r, _)| l.cmp(r));
+                for (key, value) in sorted {
                     map.serialize_entry(key, value)?;
                 }
                 map.end()

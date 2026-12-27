@@ -524,12 +524,7 @@ pub(crate) fn out_to_json<T: ReadTxn>(root: &Out, txn: &T) -> Any {
                     let len = branch.len();
                     let mut buf = vec![Out::default(); len as usize];
                     let read = walker.slice(txn, &mut buf);
-                    if read != len {
-                        panic!(
-                            "Defect: Array::to_json didn't read all elements ({}/{})",
-                            read, len
-                        );
-                    }
+                    buf.truncate(read as usize);
                     if buf.is_empty() {
                         completed = Some(Any::Array(Arc::from(Vec::new())));
                     } else {

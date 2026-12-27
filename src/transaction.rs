@@ -749,10 +749,13 @@ impl<'doc> TransactionMut<'doc> {
                                                 self.store.blocks.get_client_mut(client).unwrap();
                                             // just to make the borrow checker happy
                                         } else {
-                                            // is a Skip - add range to unappliedDS
-                                            let clock = block.clock_start().max(clock);
-                                            let len = block.len().min(clock_end - clock);
-                                            unapplied.insert(ID::new(*client, clock), len);
+                                            // is a Skip - add only the overlapping range to unappliedDS
+                                            let start = block.clock_start().max(clock);
+                                            let end = block.next_clock().min(clock_end);
+                                            if end > start {
+                                                unapplied
+                                                    .insert(ID::new(*client, start), end - start);
+                                            }
                                         }
                                     }
                                 } else {
@@ -887,18 +890,18 @@ impl<'doc> TransactionMut<'doc> {
         update.blocks.exclude(&known_state);
 
         // 2. Integrate incoming update
-        let (remaining, remaining_ds) = update.integrate(self)?;
+        let (remaining, remaining_ds, integrated_clients) = update.integrate(self)?;
 
         // 3. Check if we have pending updates to integrate
         let mut retry = false;
         {
             let store = self.store_mut();
             store.pending = if let Some(mut pending) = store.pending.take() {
-                // check if we can apply something: a client the pending update waits for has
-                // been integrated now (one with unapplicable blocks is gone from `update.blocks`),
-                // or its clock moved past the recorded one
+                // Retry pending updates only when at least one missing client actually made
+                // progress (integrated a block or advanced its clock), preventing infinite retry
+                // loops on empty or unapplicable client entries (#780).
                 for (client, &clock) in pending.missing.iter() {
-                    if update.blocks.clients.contains_key(client)
+                    if integrated_clients.contains(client)
                         || clock < store.blocks.get_clock(client)
                     {
                         retry = true;

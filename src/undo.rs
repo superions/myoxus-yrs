@@ -766,16 +766,34 @@ where
             let deleted: Vec<_> = item.insertions.blocks().collect(&txn);
             for slice in deleted {
                 if let BlockSlice::Item(slice) = slice {
-                    let mut target = txn.store.materialize(slice);
+                    let target = txn.store.materialize(slice);
                     if target.redone.is_some() {
-                        let slice = match txn.store_mut().follow_redone(target.id()) {
-                            Some(slice) => slice,
-                            None => return false,
-                        };
-                        target = txn.store.materialize(slice);
-                    }
-
-                    if !target.is_deleted() && is_in_scope(scope, Some(target)) {
+                        // Follow the redone chain while clamping each materialized slice to the
+                        // remaining length of `target` so a squashed/merged redone item does not
+                        // over-delete adjacent non-redone content (#674).
+                        let total_len = target.len();
+                        let base_id = *target.id();
+                        let mut offset = 0u32;
+                        while offset < total_len {
+                            let step_id = ID::new(base_id.client, base_id.clock + offset);
+                            let mut followed = match txn.store_mut().follow_redone(&step_id) {
+                                Some(slice) => slice,
+                                None => return false,
+                            };
+                            let remaining = total_len - offset;
+                            if followed.len() > remaining {
+                                followed.end = followed.start + remaining - 1;
+                            }
+                            let materialized = txn.store.materialize(followed);
+                            let step_len = materialized.len().max(1);
+                            if !materialized.is_deleted()
+                                && is_in_scope(scope, Some(materialized))
+                            {
+                                to_delete.push(materialized);
+                            }
+                            offset += step_len;
+                        }
+                    } else if !target.is_deleted() && is_in_scope(scope, Some(target)) {
                         to_delete.push(target);
                     }
                 }
@@ -793,8 +811,10 @@ where
                 }
             }
 
-            for &ptr in to_redo.iter() {
-                let mut ptr = ptr;
+            // Redo items in deterministic ID order so parent/sibling chains restore consistently (#799).
+            let mut to_redo_ordered: Vec<ItemPtr> = to_redo.iter().copied().collect();
+            to_redo_ordered.sort_unstable_by_key(|ptr| (ptr.id.client, ptr.id.clock));
+            for mut ptr in to_redo_ordered {
                 change_performed |= ptr
                     .redo(&mut txn, &to_redo, &item.insertions, stack, other)
                     .is_some();

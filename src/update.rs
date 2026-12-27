@@ -118,7 +118,9 @@ impl BlockSet {
     }
 
     fn split_at(blocks: &mut VecDeque<Block>, clock: u32) -> usize {
-        let mut index = Self::find_index(blocks, clock);
+        let Some(mut index) = Self::find_index(blocks, clock) else {
+            return blocks.len();
+        };
         let block = &mut blocks[index];
         let block_clock = block.clock_start();
         if let Some(right) = block.splice(clock - block_clock) {
@@ -128,32 +130,32 @@ impl BlockSet {
         index
     }
 
-    fn find_index(blocks: &VecDeque<Block>, clock: u32) -> usize {
-        let mut left = 0;
-        let mut right = blocks.len() - 1;
-        let mut block = &blocks[right];
-        let (mut start, mut end) = block.clock_range();
-        if start == clock {
-            // a common case is to just append a block at the end, so check first if we can do that
-            right
-        } else {
-            let mut mid = ((clock / end) * right as u32) as usize;
-            while left <= right {
-                block = &blocks[mid];
-                (start, end) = block.clock_range();
-                if start <= clock {
-                    if clock <= end {
-                        return mid;
-                    }
-                    left = mid + 1;
-                } else {
-                    right = mid - 1;
-                }
-                mid = (left + right) / 2;
-            }
-
-            unreachable!()
+    fn find_index(blocks: &VecDeque<Block>, clock: u32) -> Option<usize> {
+        if blocks.is_empty() {
+            return None;
         }
+        let last_idx = blocks.len() - 1;
+        let (last_start, last_end) = blocks[last_idx].clock_range();
+        if clock > last_end {
+            return None;
+        }
+        if clock >= last_start {
+            return Some(last_idx);
+        }
+        let mut left = 0usize;
+        let mut right = last_idx;
+        while left < right {
+            let mid = left + (right - left) / 2;
+            let (start, end) = blocks[mid].clock_range();
+            if clock < start {
+                right = mid;
+            } else if clock > end {
+                left = mid + 1;
+            } else {
+                return Some(mid);
+            }
+        }
+        None
     }
 }
 
@@ -271,52 +273,10 @@ impl Update {
         &self.delete_set
     }
 
-    /// Merges another update into current one. Their blocks are deduplicated and reordered.
+    /// Merges another update into current one. Their blocks and delete sets are deduplicated and reordered.
     pub fn merge(&mut self, other: Self) {
-        for (client, other_blocks) in other.blocks.clients {
-            match self.blocks.clients.entry(client) {
-                Entry::Occupied(e) => {
-                    let blocks = e.into_mut();
-                    let mut i2 = other_blocks.into_iter();
-                    let mut n2 = i2.next();
-
-                    let mut i1 = 0;
-
-                    while i1 < blocks.len() {
-                        let a = &mut blocks[i1];
-                        if let Some(b) = n2.as_ref() {
-                            if a.try_squash(b) {
-                                n2 = i2.next();
-                                continue;
-                            } else if let Block::Item(block) = a {
-                                // we only can split Block::Item
-                                let diff = (block.id().clock + block.len()) as isize
-                                    - b.id().clock as isize;
-                                if diff > 0 {
-                                    // `b`'s clock position is inside of `a` -> we need to split `a`
-                                    if let Some(new) = a.splice(diff as u32) {
-                                        blocks.insert(i1 + 1, new);
-                                    }
-                                    //blocks = self.blocks.clients.get_mut(&client).unwrap();
-                                }
-                            }
-                            i1 += 1;
-                            n2 = i2.next();
-                        } else {
-                            break;
-                        }
-                    }
-
-                    while let Some(b) = n2 {
-                        blocks.push_back(b);
-                        n2 = i2.next();
-                    }
-                }
-                Entry::Vacant(e) => {
-                    e.insert(other_blocks);
-                }
-            }
-        }
+        let current = std::mem::take(self);
+        *self = Update::merge_updates([current, other]);
     }
 
     /// Integrates current update into a block store referenced by a given transaction.
@@ -327,7 +287,8 @@ impl Update {
     pub(crate) fn integrate(
         &mut self,
         txn: &mut TransactionMut,
-    ) -> Result<(Option<PendingUpdate>, Option<Update>), UpdateError> {
+    ) -> Result<(Option<PendingUpdate>, Option<Update>, std::collections::HashSet<ClientID>), UpdateError> {
+        let mut integrated_clients = std::collections::HashSet::new();
         let remaining_blocks = if self.blocks.is_empty() {
             None
         } else {
@@ -377,6 +338,7 @@ impl Update {
                             continue;
                         }
                         txn.integrate(stack_head, 0);
+                        integrated_clients.insert(id.client);
                     }
                 }
                 next = picker.next();
@@ -390,7 +352,7 @@ impl Update {
             update
         });
 
-        Ok((remaining_blocks, remaining_ds))
+        Ok((remaining_blocks, remaining_ds, integrated_clients))
     }
 
     fn missing_dependency(
@@ -687,13 +649,17 @@ impl Update {
                         let right = dec2.current().unwrap();
                         let lid = left.id();
                         let rid = right.id();
+                        fn block_type_rank(b: &Block) -> u8 {
+                            match b {
+                                Block::Item(_) => 0,
+                                Block::GC(_) => 1,
+                                Block::Skip(_) => 2,
+                            }
+                        }
                         match lid.client.cmp(&rid.client) {
                             Ordering::Equal => match lid.clock.cmp(&rid.clock) {
-                                Ordering::Equal if left.same_type(right) => Ordering::Equal,
-                                Ordering::Equal if left.is_skip() => Ordering::Greater,
-                                Ordering::Equal => Ordering::Less,
-                                Ordering::Less if !left.is_skip() || right.is_skip() => {
-                                    Ordering::Less
+                                Ordering::Equal => {
+                                    block_type_rank(left).cmp(&block_type_rank(right))
                                 }
                                 ordering => ordering,
                             },
@@ -750,11 +716,10 @@ impl Update {
                     curr_write = curr_decoder.take();
                     curr_decoder.move_next();
                 } else if curr_write_last < curr_block.id().clock {
-                    //TODO: write currStruct & set currStruct = Skip(clock = currStruct.id.clock + currStruct.length, length = curr.id.clock - self.clock)
                     let skip = match curr_write.unwrap_or_else(|| unreachable!()) {
                         Block::Skip(mut skip) => {
-                            // extend existing skip
-                            skip.len = curr_block.id().clock + curr_block.len() - skip.clock;
+                            // Extend existing skip only up to the start of curr_block (do not swallow curr_block).
+                            skip.len = curr_block.id().clock - skip.clock;
                             skip
                         }
                         other => {
@@ -765,17 +730,33 @@ impl Update {
                     };
                     curr_write = Some(Block::Skip(skip));
                 } else {
-                    // if (currWrite.struct.id.clock + currWrite.struct.length >= curr.id.clock) {
+                    // curr_write_last >= curr_block.id().clock
                     let diff = curr_write_last.saturating_sub(curr_block.id().clock);
 
                     let mut block_slice = None;
                     if diff > 0 {
                         if let Block::Skip(skip) = curr_write_block {
-                            // prefer to slice Skip because the other struct might contain more information
-                            skip.len -= diff as u32;
+                            // Prefer to slice Skip because the other struct may contain more information.
+                            if diff >= skip.len {
+                                curr_write = curr_decoder.take();
+                                curr_decoder.move_next();
+                                continue;
+                            }
+                            skip.len -= diff;
                         } else {
                             let curr_block = curr_decoder.current_mut().unwrap();
-                            block_slice = Some(curr_block.splice(diff as u32).unwrap());
+                            if diff >= curr_block.len() {
+                                curr_decoder.move_next();
+                                continue;
+                            }
+                            match curr_block.splice(diff) {
+                                Some(sliced) => block_slice = Some(sliced),
+                                None => {
+                                    // Overlapping non-splittable block; keep the already-chosen block.
+                                    curr_decoder.move_next();
+                                    continue;
+                                }
+                            }
                         }
                     }
 
@@ -788,8 +769,8 @@ impl Update {
                             .blocks
                             .add_block(curr_write.unwrap_or_else(|| unreachable!()));
                         curr_write = block_slice.or_else(|| curr_decoder.take());
-                        curr_decoder.move_next();
                     }
+                    curr_decoder.move_next();
                 }
             } else {
                 curr_write = curr_decoder.take();
@@ -937,13 +918,23 @@ impl<'a> BlockPicker<'a> {
         }
         // This update message causally depends on another update message that doesn't exist yet
         self.missing.set_min(*missing, missing_clock(missing));
-        for item in self.stack.drain(..) {
-            // the rest of this client's blocks can't be applied either; removing the client from
-            // `store` tells the caller that nothing of it was integrated
+        for item in self.stack.drain(..).rev() {
+            // Preserve any previously stashed unapplicable blocks for this client instead of
+            // overwriting them (#780).
             let client = *item.client();
-            let mut blocks = self.store.clients.remove(&client).unwrap_or_default();
-            blocks.push_front(item);
-            self.unapplicable.clients.insert(client, blocks);
+            let mut rest = self.store.clients.remove(&client).unwrap_or_default();
+            rest.push_front(item);
+            match self.unapplicable.clients.entry(client) {
+                Entry::Occupied(mut e) => {
+                    let existing = e.get_mut();
+                    for b in rest {
+                        existing.push_back(b);
+                    }
+                }
+                Entry::Vacant(e) => {
+                    e.insert(rest);
+                }
+            }
         }
         self.next()
     }

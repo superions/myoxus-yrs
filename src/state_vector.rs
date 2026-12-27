@@ -40,7 +40,7 @@ impl StateVector {
     /// can be found in a state vectors don't need to be encoded as part of an update, because they
     /// were already observed by their remote peer, current state vector refers to.
     pub fn contains(&self, id: &ID) -> bool {
-        id.clock <= self.get(&id.client)
+        id.clock < self.get(&id.client)
     }
 
     pub fn contains_client(&self, client_id: &ClientID) -> bool {

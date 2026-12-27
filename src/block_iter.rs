@@ -259,7 +259,11 @@ impl BlockIter {
                                 as u32;
                             read += r;
                             len -= r;
-                            if self.rel + r == item.content_len(encoding) {
+                            let item_elem_len = match &item.content {
+                                ItemContent::String(s) => s.chars().count() as u32,
+                                _ => item.content_len(encoding),
+                            };
+                            if r == 0 || self.rel + r >= item_elem_len {
                                 self.rel = 0;
                             } else {
                                 self.rel += r;

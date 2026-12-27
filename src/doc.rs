@@ -640,7 +640,10 @@ impl Prelim for Doc {
     type Return = Doc;
 
     fn into_content(self, txn: &mut TransactionMut) -> (ItemContent, Option<Self>) {
-        if txn.parent_doc().is_some() {
+        if Doc::ptr_eq(&self, txn.doc()) {
+            panic!("Cannot integrate a document into itself as a sub-document");
+        }
+        if self.parent_doc().is_some() {
             panic!("Cannot integrate the document, because it's already being used as a sub-document elsewhere");
         }
         (ItemContent::Doc(self), None)
