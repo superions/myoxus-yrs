@@ -333,15 +333,22 @@ impl Update {
         } else {
             let mut picker = BlockPicker::new(&mut self.blocks);
             let mut next = picker.next();
-            let mut state = HashMap::new();
             while let Some(mut stack_head) = next {
                 if !stack_head.is_skip() {
                     let id = stack_head.id();
                     let len = stack_head.len();
-                    let local_clock = state
-                        .entry(id.client)
-                        .or_insert_with(|| txn.store.blocks.get_clock(&id.client));
-                    let offset = (*local_clock as i32) - (id.clock as i32);
+                    let Some(block_end) = id.clock.checked_add(len) else {
+                        next = picker.next();
+                        continue;
+                    };
+                    let local_clock = txn.store.blocks.get_clock(&id.client);
+                    if id.clock < local_clock
+                        && !txn.store.blocks.is_covered_by_skip(&id, block_end)
+                    {
+                        // Skip blocks overlapping already-integrated non-Skip content.
+                        next = picker.next();
+                        continue;
+                    }
 
                     if let Some(missing) =
                         Self::missing_dependency(&mut stack_head, &mut txn.store)?
@@ -350,21 +357,26 @@ impl Update {
                             picker.switch(stack_head, &missing, |c| txn.store.blocks.get_clock(c));
                         continue;
                     } else {
-                        // block has no missing dependencies, therefore we can integrate it right away
-                        if offset < 0 {
-                            // Block was send out of order (previous blocks from the same client are
+                        // Block has no missing dependencies, therefore we can integrate it right away.
+                        let local_clock = txn.store.blocks.get_clock(&id.client);
+                        if id.clock > local_clock {
+                            // Block was sent out of order (previous blocks from the same client are
                             // missing), however since it has no dependency on them, it's still safe
                             // to integrate. For that we prepend the missing hole with a Skip block.
                             txn.integrate_skip(
                                 BlockRange::new(
-                                    ID::new(id.client, *local_clock),
-                                    offset.abs() as u32,
+                                    ID::new(id.client, local_clock),
+                                    id.clock - local_clock,
                                 ),
                                 0,
                             );
+                        } else if id.clock < local_clock
+                            && !txn.store.blocks.is_covered_by_skip(&id, block_end)
+                        {
+                            next = picker.next();
+                            continue;
                         }
                         txn.integrate(stack_head, 0);
-                        *local_clock = (*local_clock).max(id.clock + len);
                     }
                 }
                 next = picker.next();
@@ -451,6 +463,25 @@ impl Update {
                     .blocks
                     .get_item_clean_start(origin)
                     .map(|slice| store.materialize(slice));
+            }
+
+            // Yjs Item.getMissing parity: if either origin resolved to a GC block (all
+            // dependencies are present yet get_item returned None), or if left and right
+            // neighbors belong to different parents / map keys, mark parent as Unknown so
+            // integrate_item garbage-collects this item instead of linking across parents.
+            let gc_origin = (item.origin.is_some() && item.left.is_none())
+                || (item.right_origin.is_some() && item.right.is_none());
+            let mismatched_neighbors = match (item.left, item.right) {
+                (Some(left), Some(right)) => {
+                    left.parent != right.parent || left.parent_sub != right.parent_sub
+                }
+                _ => false,
+            };
+            if gc_origin || mismatched_neighbors {
+                item.left = None;
+                item.right = None;
+                item.parent = TypePtr::Unknown;
+                return Ok(None);
             }
 
             // We have all missing ids, now find the items
@@ -847,22 +878,33 @@ impl Decode for Update {
 
             let client = decoder.read_client()?;
             let mut clock: u32 = decoder.read_var()?;
-            let blocks = blocks
-                .clients
-                .entry(client)
-                .or_insert_with(|| VecDeque::new());
-            // Attempt to pre-allocate memory for the blocks. If the capacity overflows and
-            // allocation fails, return an error.
-            blocks.try_reserve(blocks_len)?;
+            if blocks_len == 0 {
+                continue;
+            }
+            let already_seen = blocks.clients.contains_key(&client);
+            let mut client_blocks = VecDeque::new();
+            if !already_seen {
+                // Attempt to pre-allocate memory for the blocks. If the capacity overflows and
+                // allocation fails, return an error.
+                client_blocks.try_reserve(blocks_len.min(1024))?;
+            }
 
             for _ in 0..blocks_len {
                 let id = ID::new(client, clock);
                 if let Some(block) = Self::decode_block(id, decoder)? {
-                    // due to bug in the past it was possible for empty bugs to be generated
+                    if already_seen {
+                        return Err(Error::Malformed(MalformedKind::DuplicateClient));
+                    }
+                    // due to bug in the past it was possible for empty blocks to be generated
                     // even though they had no effect on the document store
-                    clock += block.len();
-                    blocks.push_back(block);
+                    clock = clock
+                        .checked_add(block.len())
+                        .ok_or(Error::Malformed(MalformedKind::ClockOverflow))?;
+                    client_blocks.push_back(block);
                 }
+            }
+            if !client_blocks.is_empty() {
+                blocks.clients.insert(client, client_blocks);
             }
         }
         // read delete set
@@ -1735,7 +1777,6 @@ mod test {
         use crate::encoding::read::{Error, MalformedKind};
         use crate::updates::decoder::Decode;
         use crate::{Doc, GetString, ReadTxn, StateVector, Text, Transact, Update};
-        use std::assert_matches;
 
         const TEXT: &str = "hello world, this is a yrs document";
 
@@ -1798,19 +1839,19 @@ mod test {
         #[test]
         fn zero_length_gc_block_is_rejected() {
             let bytes = [1, 1, 96, 0, BLOCK_GC_REF_NUMBER, 0, 0];
-            assert_matches!(
+            assert!(matches!(
                 Update::decode_v1(&bytes),
                 Err(Error::Malformed(MalformedKind::EmptyBlock))
-            );
+            ));
         }
 
         #[test]
         fn zero_length_skip_block_is_rejected() {
             let bytes = [1, 1, 96, 0, BLOCK_SKIP_REF_NUMBER, 0, 0];
-            assert_matches!(
+            assert!(matches!(
                 Update::decode_v1(&bytes),
                 Err(Error::Malformed(MalformedKind::EmptyBlock))
-            );
+            ));
         }
     }
 }

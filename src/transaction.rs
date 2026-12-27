@@ -772,85 +772,91 @@ impl<'doc> TransactionMut<'doc> {
         }
     }
 
-    /// Delete item under given pointer.
+    /// Delete item under given pointer iteratively (preventing stack overflow on deep trees).
     /// Returns true if block was successfully deleted, false if it was already deleted in the past.
-    pub(crate) fn delete(&mut self, mut item: ItemPtr) -> bool {
-        let mut recurse = Vec::new();
-        let mut result = false;
+    pub(crate) fn delete(&mut self, item: ItemPtr) -> bool {
+        let mut root_deleted = false;
+        let mut stack: Vec<(ItemPtr, bool)> = vec![(item, true)];
+        let mut children: Vec<ItemPtr> = Vec::new();
 
-        #[cfg(feature = "weak")]
-        let ptr = item.clone();
-        let store = self.store.deref();
-        if !item.is_deleted() {
-            if item.parent_sub.is_none() && item.is_countable() {
-                if let TypePtr::Branch(mut parent) = item.parent {
-                    parent.block_len -= item.len();
-                    parent.content_len -= item.content_len(store.offset_kind);
-                }
-            }
-
-            item.mark_as_deleted();
-            self.delete_set.insert(item.id.clone(), item.len());
-            if let Some(parent) = item.parent.as_branch() {
-                self.add_changed_type(*parent, item.parent_sub.clone());
-            } else {
-                // parent has been GC'ed
-            }
-
-            match &mut item.content {
-                ItemContent::Doc(doc) => {
-                    let subdocs = self.subdocs.get_or_init();
-                    let addr = doc.addr();
-                    if subdocs.added.remove(&addr).is_none() {
-                        subdocs.removed.insert(addr, doc.clone());
+        while let Some((mut current, is_root)) = stack.pop() {
+            let deleted_now = if !current.is_deleted() {
+                let offset_kind = self.store.offset_kind;
+                if current.parent_sub.is_none() && current.is_countable() {
+                    if let TypePtr::Branch(mut parent) = current.parent {
+                        parent.block_len -= current.len();
+                        parent.content_len -= current.content_len(offset_kind);
                     }
                 }
-                ItemContent::Type(inner) => {
-                    let branch_ptr = BranchPtr::from(inner);
-                    #[cfg(feature = "weak")]
-                    if let crate::types::TypeRef::WeakLink(source) = &branch_ptr.type_ref {
-                        source.unlink_all(self, branch_ptr);
-                    }
-                    let mut ptr = branch_ptr.start;
-                    self.changed.remove(&TypePtr::Branch(branch_ptr));
 
-                    while let Some(item) = ptr.as_deref() {
-                        if !item.is_deleted() {
-                            recurse.push(ptr.unwrap());
+                current.mark_as_deleted();
+                self.delete_set.insert(current.id, current.len());
+                if let Some(parent) = current.parent.as_branch() {
+                    self.add_changed_type(*parent, current.parent_sub.clone());
+                } else {
+                    // parent has been GC'ed
+                }
+
+                children.clear();
+                match &mut current.content {
+                    ItemContent::Doc(doc) => {
+                        let subdocs = self.subdocs.get_or_init();
+                        let addr = doc.addr();
+                        if subdocs.added.remove(&addr).is_none() {
+                            subdocs.removed.insert(addr, doc.clone());
+                        }
+                    }
+                    ItemContent::Type(inner) => {
+                        let branch_ptr = BranchPtr::from(inner);
+                        #[cfg(feature = "weak")]
+                        if let crate::types::TypeRef::WeakLink(source) = &branch_ptr.type_ref {
+                            source.unlink_all(self, branch_ptr);
+                        }
+                        let mut ptr = branch_ptr.start;
+                        self.changed.remove(&TypePtr::Branch(branch_ptr));
+
+                        while let Some(item) = ptr.as_deref() {
+                            if !item.is_deleted() {
+                                children.push(ptr.unwrap());
+                            }
+                            ptr = item.right;
                         }
 
-                        ptr = item.right.clone();
+                        for &ptr in branch_ptr.map.values() {
+                            children.push(ptr);
+                        }
                     }
-
-                    for ptr in branch_ptr.map.values() {
-                        recurse.push(ptr.clone());
+                    _ => { /* nothing to do for other content types */ }
+                }
+                if current.info.is_linked() {
+                    // notify links that current element has been removed
+                    if let Some(linked_by) = self.store.linked_by.remove(&current) {
+                        for link in linked_by {
+                            self.add_changed_type(link, current.parent_sub.clone());
+                        }
                     }
                 }
-                _ => { /* nothing to do for other content types */ }
-            }
-            if item.info.is_linked() {
-                // notify links that current element has been removed
-                if let Some(linked_by) = self.store.linked_by.remove(&item) {
-                    for link in linked_by {
-                        self.add_changed_type(link, item.parent_sub.clone());
-                    }
+                // Push children in reverse order onto the LIFO stack to preserve DFS deletion order.
+                for &child in children.iter().rev() {
+                    stack.push((child, false));
                 }
-            }
-            result = true;
-        }
+                true
+            } else {
+                false
+            };
 
-        for &ptr in recurse.iter() {
-            let id = *ptr.id();
-            if !self.delete(ptr) {
-                // Whis will be gc'd later and we want to merge it if possible
+            if is_root {
+                root_deleted = deleted_now;
+            } else if !deleted_now {
+                // This will be gc'd later and we want to merge it if possible.
                 // We try to merge all deleted items after each transaction,
-                // but we have no knowledge about that this needs to be merged
-                // since it is not in transaction.ds. Hence we add it to transaction._mergeStructs
-                self.merge_blocks.push(id);
+                // but we have no knowledge that this needs to be merged
+                // since it is not in transaction.delete_set. Hence we add it to transaction.merge_blocks.
+                self.merge_blocks.push(*current.id());
             }
         }
 
-        result
+        root_deleted
     }
 
     /// Applies a deserialized [Update] contents into a document owning current transaction. Update

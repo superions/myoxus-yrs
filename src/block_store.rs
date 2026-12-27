@@ -305,6 +305,18 @@ impl BlockStore {
         }
     }
 
+    pub(crate) fn is_covered_by_skip(&self, id: &ID, block_end: u32) -> bool {
+        match self.get_block(id) {
+            Some(block) => matches!(
+                block.as_ref(),
+                Block::Skip(skip)
+                    if id.clock >= skip.clock
+                        && skip.clock.checked_add(skip.len).is_some_and(|end| block_end <= end)
+            ),
+            None => false,
+        }
+    }
+
     pub fn push(&mut self, block: Block) {
         let id = block.id();
         match self.clients.entry(id.client) {
@@ -312,20 +324,46 @@ impl BlockStore {
                 let list = e.get_mut();
                 match list.last() {
                     Some(last) if last.as_ref().next_clock() != block.clock_start() => {
-                        // this replaces an integrated skip
+                        // This path is only valid when replacing a covering Skip block;
+                        // never overwrite a live linked Item or GC block.
                         let clock_start = block.clock_start();
-                        let mut index = list.find_index(clock_start).unwrap();
-                        let skip = unsafe { &*list.inner[index].get() };
-                        let diff_start = clock_start - skip.clock_start();
-                        let diff_end = skip.next_clock() - block.next_clock();
+                        let block_end = block
+                            .clock_start()
+                            .checked_add(block.len())
+                            .expect("BlockStore::push block clock range overflow");
+                        let mut index = list
+                            .find_index(clock_start)
+                            .expect("BlockStore::push target clock not found");
+                        let skip_range = match unsafe { &*list.inner[index].get() } {
+                            Block::Skip(skip) => *skip,
+                            other => panic!(
+                                "BlockStore::push attempted to overwrite non-Skip block {:?} with {:?}",
+                                other.range(),
+                                block.range()
+                            ),
+                        };
+                        let skip_end = skip_range
+                            .clock
+                            .checked_add(skip_range.len)
+                            .expect("BlockStore::push skip range overflow");
+                        assert!(
+                            clock_start >= skip_range.clock && block_end <= skip_end,
+                            "BlockStore::push block {:?} is not covered by Skip {:?}",
+                            block.range(),
+                            skip_range
+                        );
+                        let diff_start = clock_start - skip_range.clock;
+                        let diff_end = skip_end - block_end;
                         if diff_start > 0 {
-                            list.insert(index, Block::Skip(BlockRange::new(skip.id(), diff_start)));
+                            list.insert(
+                                index,
+                                Block::Skip(BlockRange::new(skip_range.id(), diff_start)),
+                            );
                             index += 1;
                         }
                         if diff_end > 0 {
-                            let mut id = block.id();
-                            id.clock += block.len();
-                            let skip = Block::Skip(BlockRange::new(id, diff_end));
+                            let next_id = ID::new(block.id().client, block_end);
+                            let skip = Block::Skip(BlockRange::new(next_id, diff_end));
                             list.inner.insert(index + 1, UnsafeCell::new(skip));
                         }
                         self.skips.remove_range(&block.range());
@@ -500,5 +538,123 @@ impl std::fmt::Display for BlockStore {
             s.field(&k.to_string(), v);
         }
         s.finish()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use crate::block::{Block, ClientID, Item, ItemContent, ItemPtr};
+    use crate::block_store::BlockStore;
+    use crate::types::TypePtr;
+    use crate::{Doc, GetString, Text, Transact, Update, ID};
+
+    #[test]
+    #[should_panic(expected = "attempted to overwrite non-Skip block")]
+    fn block_store_push_refuses_to_overwrite_live_item() {
+        let mut store = BlockStore::default();
+        let item1 = Item::new(
+            ID::new(ClientID::new(1), 0),
+            None,
+            None,
+            None,
+            None,
+            TypePtr::Named("t".into()),
+            None,
+            ItemContent::String("a".into()),
+        )
+        .unwrap();
+        let item2 = Item::new(
+            ID::new(ClientID::new(1), 1),
+            None,
+            None,
+            None,
+            None,
+            TypePtr::Named("t".into()),
+            None,
+            ItemContent::String("b".into()),
+        )
+        .unwrap();
+        let overlap = Item::new(
+            ID::new(ClientID::new(1), 0),
+            None,
+            None,
+            None,
+            None,
+            TypePtr::Named("t".into()),
+            None,
+            ItemContent::String("c".into()),
+        )
+        .unwrap();
+        store.push(Block::Item(item1));
+        store.push(Block::Item(item2));
+        // Must panic instead of freeing live item1 at clock 0!
+        store.push(Block::Item(overlap));
+    }
+
+    #[test]
+    fn update_integrate_skips_overlapping_non_skip_blocks_directly() {
+        let doc = Doc::with_client_id(1);
+        let text = doc.get_or_insert_text("t");
+        text.insert(&mut doc.transact_mut(), 0, "hello");
+
+        let mut dup_update = Update::new();
+        dup_update.blocks.add_block(Block::Item(
+            Item::new(
+                ID::new(ClientID::new(1), 0),
+                None,
+                None,
+                None,
+                None,
+                TypePtr::Named("t".into()),
+                None,
+                ItemContent::String("xxxxx".into()),
+            )
+            .unwrap(),
+        ));
+
+        {
+            let mut txn = doc.transact_mut();
+            let (pending, ds) = dup_update.integrate(&mut txn).unwrap();
+            assert!(pending.is_none());
+            assert!(ds.is_none());
+        }
+        assert_eq!(text.get_string(&doc.transact()), "hello");
+    }
+
+    #[test]
+    fn item_ptr_try_squash_rejects_mismatched_parent_or_sub() {
+        let mut a = Item::new(
+            ID::new(ClientID::new(1), 0),
+            None,
+            None,
+            None,
+            None,
+            TypePtr::Named("p1".into()),
+            None,
+            ItemContent::String("a".into()),
+        )
+        .unwrap();
+        let mut b = Item::new(
+            ID::new(ClientID::new(1), 1),
+            None,
+            Some(ID::new(ClientID::new(1), 0)),
+            None,
+            None,
+            TypePtr::Named("p2".into()),
+            None,
+            ItemContent::String("b".into()),
+        )
+        .unwrap();
+        let mut a_ptr = ItemPtr::from(&mut a);
+        let b_ptr = ItemPtr::from(&mut b);
+        a_ptr.right = Some(b_ptr);
+        assert!(!a_ptr.try_squash(b_ptr));
+
+        // Same parent, different parent_sub must also reject.
+        b.parent = TypePtr::Named("p1".into());
+        b.parent_sub = Some("k".into());
+        let b_ptr = ItemPtr::from(&mut b);
+        a_ptr.right = Some(b_ptr);
+        assert!(!a_ptr.try_squash(b_ptr));
     }
 }

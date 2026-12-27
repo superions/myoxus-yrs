@@ -663,10 +663,12 @@ impl ItemPtr {
     /// each other as their left/right neighbors respectively.
     pub(crate) fn try_squash(&mut self, other: ItemPtr) -> bool {
         if self.id.client == other.id.client
-            && self.id.clock + self.len() == other.id.clock
+            && self.id.clock.checked_add(self.len()) == Some(other.id.clock)
             && other.origin == Some(self.last_id())
             && self.right_origin == other.right_origin
             && self.right == Some(other)
+            && self.parent == other.parent
+            && self.parent_sub == other.parent_sub
             && self.is_deleted() == other.is_deleted()
             && (self.redone.is_none() && other.redone.is_none())
             && (!self.info.is_linked() && !other.info.is_linked()) // linked items cannot be merged
@@ -1006,13 +1008,32 @@ impl<'doc> TransactionMut<'doc> {
             item.trim(offset, store);
         }
 
-        // always try to copy over parent_sub from neighbor - this way we can reuse Arc<str> instead
-        // of allocating new one every time
-        item.parent_sub = match item.left.as_ref().and_then(|left| left.parent_sub.clone()) {
-            None => item.right.as_ref().and_then(|left| left.parent_sub.clone()),
-            parent_sub => parent_sub,
+        // Yjs Item.getMissing parity: reject items whose origins resolved to GC blocks
+        // or whose left/right neighbors disagree on parent or parent_sub.
+        let gc_origin = (item.origin.is_some() && item.left.is_none())
+            || (item.right_origin.is_some() && item.right.is_none());
+        let mismatched_neighbors = match (item.left, item.right) {
+            (Some(left), Some(right)) => {
+                left.parent != right.parent || left.parent_sub != right.parent_sub
+            }
+            _ => false,
+        };
+        if gc_origin || mismatched_neighbors {
+            self.integrate_gc(item.range(), offset);
+            return None;
         }
-        .or(item.parent_sub);
+
+        // Reuse Arc<str> from an adjacent neighbor when both belong to the same key,
+        // without mixing `left`'s `None` parent_sub with `right`'s `Some(key)`.
+        if let Some(left) = item.left {
+            if item.parent_sub.is_none() || item.parent_sub == left.parent_sub {
+                item.parent_sub = left.parent_sub.clone();
+            }
+        } else if let Some(right) = item.right {
+            if item.parent_sub.is_none() || item.parent_sub == right.parent_sub {
+                item.parent_sub = right.parent_sub.clone();
+            }
+        }
 
         let mut parent = match &item.parent {
             TypePtr::Branch(branch) => *branch,
@@ -1032,6 +1053,18 @@ impl<'doc> TransactionMut<'doc> {
                 return None;
             }
         };
+
+        let parent_ptr = TypePtr::Branch(parent);
+        if item
+            .left
+            .is_some_and(|l| l.parent != parent_ptr || l.parent_sub != item.parent_sub)
+            || item
+                .right
+                .is_some_and(|r| r.parent != parent_ptr || r.parent_sub != item.parent_sub)
+        {
+            self.integrate_gc(item.range(), offset);
+            return None;
+        }
 
         if item.detect_conflict() {
             item.resolve_conflict(&mut store.blocks);
@@ -1061,7 +1094,11 @@ impl<'doc> TransactionMut<'doc> {
             right.left = Some(item_ptr);
         } else if let Some(parent_sub) = item.parent_sub.as_ref() {
             // set as current parent value if right === null and this is parentSub
-            parent.map.insert(parent_sub.clone(), item_ptr);
+            if let Some(prev) = parent.map.insert(parent_sub.clone(), item_ptr) {
+                if Some(prev) != item.left {
+                    self.delete(prev);
+                }
+            }
             if let Some(left) = item.left {
                 #[cfg(feature = "weak")]
                 if left.info.is_linked() {
@@ -1566,6 +1603,9 @@ impl Item {
 
     pub(crate) fn gc(&mut self, collector: &mut GCCollector, parent_gc: bool) {
         if self.is_deleted() {
+            if !self.content.all_deleted() {
+                return;
+            }
             self.content.gc(collector);
             let len = self.len();
             if parent_gc {
@@ -2141,25 +2181,68 @@ impl ItemContent {
         }
     }
 
-    pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
-        match self {
-            ItemContent::Type(branch) => {
-                let mut curr = branch.start.take();
-                while let Some(mut item) = curr {
-                    curr = item.right.clone();
-                    item.gc(collector, true);
+    /// Checks iteratively whether all descendant items within a shared type are deleted.
+    /// Prevents `Item::gc` from dropping a `Box<Branch>` while live children still hold
+    /// pointers to it or to deleted siblings.
+    pub(crate) fn all_deleted(&self) -> bool {
+        let mut stack = Vec::new();
+        if let ItemContent::Type(branch) = self {
+            stack.push(BranchPtr::from(branch));
+        }
+        while let Some(branch) = stack.pop() {
+            let mut curr = branch.start;
+            while let Some(item) = curr {
+                if !item.is_deleted() {
+                    return false;
                 }
-
-                for (_, ptr) in branch.map.drain() {
-                    curr = Some(ptr);
-                    while let Some(mut item) = curr {
-                        curr = item.left.clone();
-                        item.gc(collector, true);
-                        continue;
+                if let ItemContent::Type(child) = &item.content {
+                    stack.push(BranchPtr::from(child));
+                }
+                curr = item.right;
+            }
+            for &ptr in branch.map.values() {
+                let mut curr = Some(ptr);
+                while let Some(item) = curr {
+                    if !item.is_deleted() {
+                        return false;
                     }
+                    if let ItemContent::Type(child) = &item.content {
+                        stack.push(BranchPtr::from(child));
+                    }
+                    curr = item.left;
                 }
             }
-            _ => {}
+        }
+        true
+    }
+
+    pub(crate) fn gc(&mut self, collector: &mut GCCollector) {
+        let mut stack = Vec::new();
+        if let ItemContent::Type(branch) = self {
+            Self::drain_branch_for_gc(branch, &mut stack);
+        }
+        while let Some(mut item) = stack.pop() {
+            if item.is_deleted() {
+                if let ItemContent::Type(branch) = &mut item.content {
+                    Self::drain_branch_for_gc(branch, &mut stack);
+                }
+                collector.mark(&item.id);
+            }
+        }
+    }
+
+    fn drain_branch_for_gc(branch: &mut Branch, stack: &mut Vec<ItemPtr>) {
+        let mut curr = branch.start.take();
+        while let Some(item) = curr {
+            curr = item.right;
+            stack.push(item);
+        }
+        for (_, ptr) in branch.map.drain() {
+            let mut curr = Some(ptr);
+            while let Some(item) = curr {
+                curr = item.left;
+                stack.push(item);
+            }
         }
     }
 }

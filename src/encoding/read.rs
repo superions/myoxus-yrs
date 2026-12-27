@@ -37,10 +37,12 @@ impl Error {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MalformedKind {
     Utf8,
     EmptyBlock,
+    DuplicateClient,
+    ClockOverflow,
 }
 
 impl Display for MalformedKind {
@@ -48,6 +50,8 @@ impl Display for MalformedKind {
         match self {
             MalformedKind::Utf8 => write!(f, "invalid UTF-8 sequence"),
             MalformedKind::EmptyBlock => write!(f, "block cannot have 0 length"),
+            MalformedKind::DuplicateClient => write!(f, "duplicate non-empty client block section"),
+            MalformedKind::ClockOverflow => write!(f, "block clock overflowed u32"),
         }
     }
 }
