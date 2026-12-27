@@ -3,9 +3,9 @@
 
 [package]
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.95"
 name = "myoxus-yrs"
-version = "0.28.2-myoxus.1"
+version = "0.28.3"
 authors = [
     "Kevin Jahns <kevin.jahns@pm.me>",
     "Bartosz Sypytkowski <b.sypytkowski@gmail.com>",
@@ -25,7 +25,7 @@ keywords = [
 ]
 license = "MIT"
 repository = "https://github.com/superions/myoxus-yrs"
-include = ["/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md", "/CHANGELOG.md", "/src/**", "/tests/**", "/benches/**", "/docs/**", "/upstream/**", "/scripts/fetch-test-assets.py"]
+include = ["/Cargo.toml", "/Cargo.lock", "/LICENSE", "/README.md", "/CHANGELOG.md", "/SECURITY.md", "/src/**", "/tests/**", "/benches/**", "/docs/**", "/upstream/**", "/scripts/fetch-test-assets.py"]
 
 [package.metadata.myoxus]
 upstream-package = "yrs"
@@ -97,7 +97,7 @@ features = [
 version = "1.0"
 
 [dependencies.compact_str]
-version = "=0.10.0"
+version = "0.10"
 
 [dependencies.smallvec]
 version = "1.13"
@@ -109,9 +109,6 @@ features = [
 
 [dependencies.thiserror]
 version = "2"
-
-[dev-dependencies.assert_matches2]
-version = "0.1"
 
 [dev-dependencies.criterion]
 version = "0.8"

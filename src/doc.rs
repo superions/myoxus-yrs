@@ -406,8 +406,8 @@ impl Doc {
         for subdoc in subdocs {
             subdoc.destroy(Some(&mut txn));
         }
-        if let Some(parent_txn) = parent_txn {
-            if txn.store.parent.as_ref().is_some_and(|link| link.matches(parent_txn.doc())) {
+        if let Some(parent_txn) = parent_txn
+            && txn.store.parent.as_ref().is_some_and(|link| link.matches(parent_txn.doc())) {
                 let parent_ref = txn.store.parent.take().unwrap();
                 // The matching parent transaction owns the store and excludes GC.
                 // Removal may already have collected this item before destroy delivery.
@@ -432,7 +432,6 @@ impl Doc {
                     }
                 }
             }
-        }
         // super.destroy(): cleanup the events
         if let Some(events) = txn.store_mut().events.take() {
             events.destroy_events.trigger(|cb| cb(&txn, self));

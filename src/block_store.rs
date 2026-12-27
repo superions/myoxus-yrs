@@ -228,15 +228,12 @@ impl ClientBlockList {
                 (Block::Item(left), Block::Item(right)) => {
                     let left = ItemPtr::from(left);
                     let right = ItemPtr::from(right.as_ref());
-                    if let Some(key) = right.parent_sub.as_deref() {
-                        if let TypePtr::Branch(mut parent) = right.parent {
-                            if let Some(e) = parent.map.get_mut(key) {
-                                if right == *e {
+                    if let Some(key) = right.parent_sub.as_deref()
+                        && let TypePtr::Branch(mut parent) = right.parent
+                            && let Some(e) = parent.map.get_mut(key)
+                                && right == *e {
                                     *e = left;
                                 }
-                            }
-                        }
-                    }
                 }
                 _ => { /* cannot squash incompatible types */ }
             }
@@ -262,17 +259,13 @@ impl ClientBlockList {
                 && left.try_squash(right)
             {
                 // update parent's map entry if necessary
-                if let Block::Item(right) = right {
-                    if let Some(parent_sub) = &right.parent_sub {
-                        if let Some(mut parent) = right.parent.as_branch().copied() {
-                            if let Some(e) = parent.map.get_mut(parent_sub) {
-                                if **e == **right {
+                if let Block::Item(right) = right
+                    && let Some(parent_sub) = &right.parent_sub
+                        && let Some(mut parent) = right.parent.as_branch().copied()
+                            && let Some(e) = parent.map.get_mut(parent_sub)
+                                && **e == **right {
                                     *e = left.as_item().unwrap(); // already confirmed they're the same_type
                                 }
-                            }
-                        }
-                    }
-                }
             } else {
                 break;
             }

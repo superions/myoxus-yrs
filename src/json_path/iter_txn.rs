@@ -325,14 +325,13 @@ where
 
             if !early_return {
                 return self.frame.current.clone();
-            } else if self.frame.is_descending {
-                if let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
+            } else if self.frame.is_descending
+                && let Some(iter) = any_iter(self.txn, self.frame.current.clone()) {
                     self.frame.iter = Some(iter);
                     self.frame.is_descending = true;
                     self.frame.index = self.frame.index.saturating_sub(1);
                     continue 'outer;
                 }
-            }
 
             if self.frame.iter.is_none() && !self.frame.ascend() {
                 return None;

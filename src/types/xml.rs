@@ -1307,11 +1307,10 @@ where
             self.first_call = false;
             self.current = n;
         }
-        if let Some(current) = self.current {
-            if let ItemContent::Type(t) = &current.content {
+        if let Some(current) = self.current
+            && let ItemContent::Type(t) = &current.content {
                 result = XmlOut::try_from(BranchPtr::from(t)).ok();
             }
-        }
         result
     }
 }
@@ -1383,14 +1382,12 @@ impl<'a, T> Iterator for Siblings<'a, T> {
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(item) = self.current.as_deref() {
             self.current = item.right;
-            if let Some(right) = self.current.as_deref() {
-                if !right.is_deleted() {
-                    if let ItemContent::Type(inner) = &right.content {
+            if let Some(right) = self.current.as_deref()
+                && !right.is_deleted()
+                    && let ItemContent::Type(inner) = &right.content {
                         let ptr = BranchPtr::from(inner);
                         return XmlOut::try_from(ptr).ok();
                     }
-                }
-            }
         }
 
         None
@@ -1401,14 +1398,12 @@ impl<'a, T> DoubleEndedIterator for Siblings<'a, T> {
     fn next_back(&mut self) -> Option<Self::Item> {
         while let Some(item) = self.current.as_deref() {
             self.current = item.left;
-            if let Some(left) = self.current.as_deref() {
-                if !left.is_deleted() {
-                    if let ItemContent::Type(inner) = &left.content {
+            if let Some(left) = self.current.as_deref()
+                && !left.is_deleted()
+                    && let ItemContent::Type(inner) = &left.content {
                         let ptr = BranchPtr::from(inner);
                         return XmlOut::try_from(ptr).ok();
                     }
-                }
-            }
         }
 
         None

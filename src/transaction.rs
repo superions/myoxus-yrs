@@ -703,8 +703,8 @@ impl<'doc> TransactionMut<'doc> {
                             let mut block = blocks.get(index).unwrap();
                             let block = block.as_mut();
                             // split the first item if necessary
-                            if !block.is_deleted() && block.clock_start() < clock {
-                                if let Some(item) = block.as_item() {
+                            if !block.is_deleted() && block.clock_start() < clock
+                                && let Some(item) = block.as_item() {
                                     if let Some(split) = self
                                         .store
                                         .blocks
@@ -715,7 +715,6 @@ impl<'doc> TransactionMut<'doc> {
                                     }
                                     blocks = self.store.blocks.get_client_mut(client).unwrap();
                                 }
-                            }
 
                             while index < blocks.len() {
                                 let mut block = blocks.get(index).unwrap();
@@ -724,26 +723,24 @@ impl<'doc> TransactionMut<'doc> {
                                 if block.clock_start() < clock_end {
                                     if !block.is_deleted() {
                                         if let Some(item) = block.as_item() {
-                                            if item.id.clock + item.len() > clock_end {
-                                                if let Some(split) =
+                                            if item.id.clock + item.len() > clock_end
+                                                && let Some(split) =
                                                     self.store.blocks.split_block_inner(
                                                         item,
                                                         clock_end - item.id.clock,
                                                     )
                                                 {
-                                                    if item.info.is_linked() {
-                                                        if let Some(links) =
+                                                    if item.info.is_linked()
+                                                        && let Some(links) =
                                                             self.store.linked_by.get(&item).cloned()
                                                         {
                                                             self.store
                                                                 .linked_by
                                                                 .insert(split, links);
                                                         }
-                                                    }
 
                                                     self.merge_blocks.push(*split.id());
                                                 }
-                                            }
                                             self.delete(item);
                                             blocks =
                                                 self.store.blocks.get_client_mut(client).unwrap();
@@ -793,12 +790,11 @@ impl<'doc> TransactionMut<'doc> {
         while let Some((mut current, is_root)) = stack.pop() {
             let deleted_now = if !current.is_deleted() {
                 let offset_kind = self.store.offset_kind;
-                if current.parent_sub.is_none() && current.is_countable() {
-                    if let TypePtr::Branch(mut parent) = current.parent {
+                if current.parent_sub.is_none() && current.is_countable()
+                    && let TypePtr::Branch(mut parent) = current.parent {
                         parent.block_len -= current.len();
                         parent.content_len -= current.content_len(offset_kind);
                     }
-                }
 
                 current.mark_as_deleted();
                 self.delete_set.insert(current.id, current.len());
@@ -1012,8 +1008,8 @@ impl<'doc> TransactionMut<'doc> {
             }
 
             if let Some(item) = current.item {
-                if item.info.is_linked() {
-                    if let Some(linked_by) = all_links.get(&item) {
+                if item.info.is_linked()
+                    && let Some(linked_by) = all_links.get(&item) {
                         for &link in linked_by.iter() {
                             if visited.insert(link) {
                                 Self::call_type_observers(
@@ -1027,7 +1023,6 @@ impl<'doc> TransactionMut<'doc> {
                             }
                         }
                     }
-                }
                 if let TypePtr::Branch(parent) = item.parent {
                     current = parent;
                     continue;
@@ -1164,15 +1159,14 @@ impl<'doc> TransactionMut<'doc> {
 
         // 8. get merge_structs and try to merge to left
         for id in self.merge_blocks.iter() {
-            if let Some(blocks) = self.store.blocks.get_client_mut(&id.client) {
-                if let Some(replaced_pos) = blocks.find_index(id.clock) {
+            if let Some(blocks) = self.store.blocks.get_client_mut(&id.client)
+                && let Some(replaced_pos) = blocks.find_index(id.clock) {
                     if replaced_pos + 1 < blocks.len() {
                         blocks.squash_left(replaced_pos + 1);
                     } else if replaced_pos > 0 {
                         blocks.squash_left(replaced_pos);
                     }
                 }
-            }
         }
 
         // 9. emit 'afterTransactionCleanup', 'update', 'updateV2'
@@ -1223,13 +1217,11 @@ impl<'doc> TransactionMut<'doc> {
 
         // check if another formatting item was inserted
         for item in self.insert_set.iter_blocks(&self.store.blocks) {
-            if let Some(item) = item.as_item() {
-                if !item.is_deleted() {
-                    if let ItemContent::Format(_, _) = &item.content {
+            if let Some(item) = item.as_item()
+                && !item.is_deleted()
+                    && let ItemContent::Format(_, _) = &item.content {
                         needs_cleanup.insert(*item.parent.as_branch().unwrap());
                     }
-                }
-            }
         }
 
         // cleanup in a new transaction
@@ -1308,13 +1300,12 @@ impl<'doc> TransactionMut<'doc> {
             if !item.is_deleted() && item.is_countable() {
                 break; // we hit non-deleted non-format item
             }
-            if let ItemContent::Format(key, _) = &item.content {
-                if !item.is_deleted()
+            if let ItemContent::Format(key, _) = &item.content
+                && !item.is_deleted()
                     && !attrs.insert(key.clone()) {
                         self.delete(item);
                         self.cleanups.insert(item.id, item.len);
                     }
-            }
             itemo = item.left;
         }
     }
@@ -1336,11 +1327,10 @@ impl<'doc> TransactionMut<'doc> {
                 break;
             }
 
-            if !endp.is_deleted() {
-                if let ItemContent::Format(key, _) = &endp.content {
+            if !endp.is_deleted()
+                && let ItemContent::Format(key, _) = &endp.content {
                     end_fmts.insert(key.clone(), endp);
                 }
-            }
             end = endp.right;
         }
 
@@ -1351,8 +1341,8 @@ impl<'doc> TransactionMut<'doc> {
                 reached_curr = true;
             }
             let startp = start.unwrap();
-            if !startp.is_deleted() {
-                if let ItemContent::Format(key, attr) = &startp.content {
+            if !startp.is_deleted()
+                && let ItemContent::Format(key, attr) = &startp.content {
                     let value = &**attr;
                     let start_attr_value = start_attrs.get(key).map_or(&Any::Null, |a| &**a);
                     if end_fmts.get(key) != Some(&startp) || start_attr_value == value {
@@ -1380,7 +1370,6 @@ impl<'doc> TransactionMut<'doc> {
                         }
                     }
                 }
-            }
             start = startp.right;
         }
 
@@ -1425,11 +1414,10 @@ impl<'doc> TransactionMut<'doc> {
         for (&client, &clock) in snapshot.state_map.iter() {
             if let Some(ptr) = blocks.get_item(&ID::new(client, clock)) {
                 let ptr_clock = ptr.id.clock;
-                if ptr_clock < clock {
-                    if let Some(right) = blocks.split_block_inner(ptr, clock - ptr_clock) {
+                if ptr_clock < clock
+                    && let Some(right) = blocks.split_block_inner(ptr, clock - ptr_clock) {
                         merge_blocks.push(*right.id());
                     }
-                }
             }
         }
 

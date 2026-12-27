@@ -71,16 +71,59 @@ merging and byte/UTF-16 offset semantics remain the intended contract.
 This removes `smallstr` from the dependency graph. It does not establish a
 performance improvement for every workload.
 
-## Compiler warnings
+## Security, soundness, DoS, and CRDT hardening (`0.28.3`, first stable SemVer release based on Yrs 0.28.2)
 
-The carried cleanup removes unused imports and unnecessary mutable bindings,
-gates weak-only bindings with their consumers and spells elided return
-lifetimes as `'_`. It adds no warning suppression.
+- **Memory safety & recursion hardening:** Rejects clock-wrapping and duplicate
+  non-empty client sections during decode, enforces a skip-only overwrite
+  invariant in `BlockStore::push`, guards `Item::gc` with an iterative
+  `all_deleted()` check before dropping a `Box<Branch>`, enforces parent/key
+  equality and Yjs GC-origin parity before squashing or linking items, and
+  converts `TransactionMut::delete` and `Item::gc`/`ItemContent::gc` to
+  iterative traversal.
+- **`unsafe` soundness & aliasing:** Replaces unsafe `Any::to_json` writes,
+  `UnsafeCell` event caches (`OnceCell`), unsound `Unpin` impls on transaction
+  futures, raw `AtomicPtr` in `UndoManager` (`Weak<Mutex<...>>`), and unsynchronized
+  observer mutation; gates `Doc: Send + Sync` on `feature = "sync"`; reimplements
+  deprecated `AtomicRef` on `arc_swap::ArcSwapOption`.
+- **Untrusted wire DoS hardening:** Replaces identity `ClientHasher` with a
+  per-process randomly keyed hasher; validates `ClientID::try_new` bounds across
+  all decoders; caps initial `try_reserve` at 1024; hardens `varint`, `DecoderV2`
+  (with configurable element budgets), `IdMap`, `IdSet`, `Any` depth (`512` +
+  iterative traversal/`drop_iterative`), `JsonPath`, `Awareness`, and sync
+  protocol framing/clocks.
+- **CRDT & Unicode fixes:** Fixes non-BMP/emoji `YArray::to_json`, UTF-16
+  surrogate splitting (`#801`), `ItemSlice::encode`, V2 31-bit diff overflow,
+  unsigned `> 2^31` clocks, `Update::merge` delete sets, pending updates
+  (`#780`), `merge_updates` total order (`#797`, `#802`, `#805`), `WeakLink`
+  (`#781`), `UndoManager` (`#799`, `#674`), deterministic `Serialize for Any`,
+  and sorted zero-filtered `StateVector::encode`.
 
-The Myoxus server configuration observed 31 library warnings after the 0.28
-migration, compared with the preceding 56: 30 dead-code diagnostics and one
-overwritten initialization remain. Counts depend on compiler and features;
-this is a recorded configuration-specific result, not a warning-free claim.
+## Standalone server APIs (`0.28.3`)
+
+- **`DecodeLimits` and `Update::summary()`:** `Update::decode_v1_with_limits`,
+  `Update::decode_v2_with_limits`, `Update::decode_with_limits`,
+  `StateVector::decode_v1_with_limits`, and `IdSet::decode_with_limits` enforce
+  explicit resource and strict trailing-byte limits. `Update::summary()`
+  computes per-client clock bounds, block/item counts, delete-set counts, and
+  maximum nesting depth without allocating a `Doc`.
+- **Unconditionally `Send + Sync` `Update`:** Unintegrated updates use pure
+  wire block/content representations decoupled from live `Branch` observers and
+  `Doc` handles, so `Update` is `Send + Sync` under all feature flags.
+- **`Awareness` eviction:** `Awareness::with_max_clients`,
+  `Awareness::set_max_clients`, and `Awareness::evict_stale(max_age)` bound
+  tracked clients and reclaim stale active entries and disconnected tombstones.
+
+## Compiler warnings, Edition 2024, and `// SAFETY:` hygiene
+
+The crate targets Rust Edition 2024 with MSRV `1.95`, enables
+`#![deny(unsafe_op_in_unsafe_fn)]` and
+`#![warn(clippy::undocumented_unsafe_blocks)]`, documents every remaining
+`unsafe` block and `unsafe impl` with a `// SAFETY:` justification, removes the
+crate-wide `#![allow(unused_imports)]`, and passes
+`cargo clippy --all-targets --all-features -- -D warnings`,
+`cargo clippy --all-targets --no-default-features -- -D warnings`, and
+`RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --all-features` with zero
+warnings.
 
 ## Standalone packaging
 

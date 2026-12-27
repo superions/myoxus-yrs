@@ -152,8 +152,8 @@ impl StickyIndex {
                     return None;
                 }
                 let right = store.follow_redone(right_id);
-                if let Some(right) = right {
-                    if let Some(b) = right.ptr.parent.as_branch() {
+                if let Some(right) = right
+                    && let Some(b) = right.ptr.parent.as_branch() {
                         branch = Some(*b);
                         match b.item {
                             Some(i) if i.is_deleted() => { /* do nothing */ }
@@ -186,7 +186,6 @@ impl StickyIndex {
                             }
                         }
                     }
-                }
             }
             IndexScope::Nested(id) => {
                 let store = txn.store();
@@ -280,11 +279,10 @@ impl StickyIndex {
         if self.assoc == Assoc::Before {
             false
         } else if let Some(item) = ptr.as_deref() {
-            if let Some(ptr) = item.left {
-                if let Some(pos) = self.id() {
+            if let Some(ptr) = item.left
+                && let Some(pos) = self.id() {
                     return ptr.last_id() != *pos;
                 }
-            }
             false
         } else {
             true

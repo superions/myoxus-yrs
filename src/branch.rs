@@ -726,15 +726,12 @@ impl<S: SharedRef> Nested<S> {
     pub fn get<T: ReadTxn>(&self, txn: &T) -> Option<S> {
         let store = txn.store();
         let block = store.blocks.get_block(&self.id)?;
-        if let Block::Item(block) = block.as_ref() {
-            if let ItemContent::Type(branch) = &block.content {
-                if let Some(ptr) = branch.item {
-                    if !ptr.is_deleted() {
+        if let Block::Item(block) = block.as_ref()
+            && let ItemContent::Type(branch) = &block.content
+                && let Some(ptr) = branch.item
+                    && !ptr.is_deleted() {
                         return Some(S::from(BranchPtr::from(branch)));
                     }
-                }
-            }
-        }
         None
     }
 }
@@ -887,11 +884,10 @@ impl BranchID {
 
     pub fn get_nested<T: ReadTxn>(txn: &T, id: &ID) -> Option<BranchPtr> {
         let block = txn.store().blocks.get_block(id)?;
-        if let Block::Item(block) = block.as_ref() {
-            if let ItemContent::Type(branch) = &block.content {
+        if let Block::Item(block) = block.as_ref()
+            && let ItemContent::Type(branch) = &block.content {
                 return Some(BranchPtr::from(branch));
             }
-        }
         None
     }
 

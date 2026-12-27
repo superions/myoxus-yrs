@@ -795,16 +795,15 @@ pub(crate) fn event_keys(
                 }
 
                 if txn.has_deleted(&item.id) {
-                    if let Some(prev) = prev.as_deref() {
-                        if txn.has_deleted(&prev.id) {
+                    if let Some(prev) = prev.as_deref()
+                        && txn.has_deleted(&prev.id) {
                             let old_value = prev.content.get_last().unwrap_or_default();
                             keys.insert(key.clone(), EntryChange::Removed(old_value));
                         }
-                    }
                 } else {
                     let new_value = item.content.get_last().unwrap();
-                    if let Some(prev) = prev.as_deref() {
-                        if txn.has_deleted(&prev.id) {
+                    if let Some(prev) = prev.as_deref()
+                        && txn.has_deleted(&prev.id) {
                             let old_value = prev.content.get_last().unwrap_or_default();
                             keys.insert(
                                 key.clone(),
@@ -813,7 +812,6 @@ pub(crate) fn event_keys(
 
                             continue;
                         }
-                    }
 
                     keys.insert(key.clone(), EntryChange::Inserted(new_value));
                 }

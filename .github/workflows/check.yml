@@ -10,18 +10,109 @@ permissions:
   contents: read
 
 jobs:
-  library:
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+  test-matrix:
+    name: Test (${{ matrix.os }} / ${{ matrix.feature.name }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        feature:
+          - { name: no-default-features, flags: --no-default-features }
+          - { name: sync, flags: --features sync }
+          - { name: weak, flags: --features weak }
+          - { name: small-client, flags: --features small-client }
+          - { name: all-features, flags: --all-features }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Select stable Rust
+        shell: bash
         run: |
           rustup update stable --no-self-update
           rustup default stable
       - name: Fetch verified upstream test assets
+        shell: bash
         run: python3 scripts/fetch-test-assets.py
-      - name: Test features and API examples
-        run: cargo test --locked --release --all-features
+      - name: Run debug tests
+        shell: bash
+        run: cargo test --locked ${{ matrix.feature.flags }}
+      - name: Run release tests
+        shell: bash
+        run: cargo test --locked --release ${{ matrix.feature.flags }}
+
+  lint-doc-wasm-msrv:
+    name: Clippy, Doc, Wasm32, MSRV, Fuzz, Publish Dry-Run
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Select stable Rust, clippy, wasm32, and MSRV 1.95.0
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustup target add wasm32-unknown-unknown
+          rustup toolchain install 1.95.0 --profile minimal --no-self-update
+      - name: Clippy (--all-features)
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
+      - name: Clippy (--no-default-features)
+        run: cargo clippy --locked --all-targets --no-default-features -- -D warnings
+      - name: Rustdoc (--all-features & --no-default-features)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: |
+          cargo doc --locked --no-deps --all-features
+          cargo doc --locked --no-deps --no-default-features
+      - name: Wasm32 check
+        run: |
+          cargo check --locked --target wasm32-unknown-unknown --no-default-features
+          cargo check --locked --target wasm32-unknown-unknown --all-features
+      - name: MSRV 1.95.0 check
+        run: cargo +1.95.0 check --locked --all-features
+      - name: Check fuzz crate builds
+        run: cargo check --manifest-path fuzz/Cargo.toml
       - name: Verify crates.io publication readiness
         run: cargo publish --dry-run --locked
+
+  asan:
+    name: AddressSanitizer (security & regression suites)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly toolchain
+        run: rustup toolchain install nightly --profile minimal --no-self-update
+      - name: Run AddressSanitizer regression suites
+        env:
+          RUSTFLAGS: -Zsanitizer=address
+        run: |
+          cargo +nightly test --locked --target x86_64-unknown-linux-gnu --all-features \
+            --test security_uaf_regressions \
+            --test soundness_regressions \
+            --test dos_hardening_regressions \
+            --test correctness_regressions \
+            --test standalone_features \
+            --test fork_regressions
+
+  miri:
+    name: Miri (core unit soundness)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install nightly + miri
+        run: |
+          rustup toolchain install nightly --profile minimal --component miri,rust-src --no-self-update
+      - name: Run Miri on core unit modules
+        run: |
+          cargo +nightly miri test --locked --lib -- \
+            any:: atomic:: observer:: state_vector:: id_set:: id_map:: ids:: \
+            json_path::parse json_path::iter_any \
+            encoding::read encoding::write encoding::varint encoding::serde \
+            updates::decoder:: \
+            --skip id_set::test::deleted_blocks \
+            --skip id_set::test::delete_set_encoding_compatibility \
+            --skip ids::test::iter_blocks \
+            --skip state_vector::test::ordering_one_of \
+            --skip updates::decoder::test::decode_v2_malformed_input_never_panics

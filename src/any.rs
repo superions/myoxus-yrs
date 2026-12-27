@@ -82,15 +82,13 @@ impl Any {
                 remaining,
                 ..
             }) = stack.last_mut()
-            {
-                if *remaining > 0 && current_key.is_none() {
+                && *remaining > 0 && current_key.is_none() {
                     let key = decoder.read_string()?;
                     if key.len() > limits.max_string_bytes {
                         return Err(Error::Malformed(MalformedKind::LimitExceeded));
                     }
                     *current_key = Some(key.to_owned());
                 }
-            }
 
             let tag = decoder.read_u8()?;
             let mut completed = match tag {
@@ -180,11 +178,10 @@ impl Any {
                     Some(DecodeFrame::Array { items, remaining }) => {
                         items.push(value);
                         *remaining -= 1;
-                        if *remaining == 0 {
-                            if let Some(DecodeFrame::Array { items, .. }) = stack.pop() {
+                        if *remaining == 0
+                            && let Some(DecodeFrame::Array { items, .. }) = stack.pop() {
                                 completed = Some(Any::Array(Arc::from(items)));
                             }
-                        }
                     }
                     Some(DecodeFrame::Map {
                         entries,
@@ -195,11 +192,10 @@ impl Any {
                             entries.insert(key, value);
                         }
                         *remaining -= 1;
-                        if *remaining == 0 {
-                            if let Some(DecodeFrame::Map { entries, .. }) = stack.pop() {
+                        if *remaining == 0
+                            && let Some(DecodeFrame::Map { entries, .. }) = stack.pop() {
                                 completed = Some(Any::Map(Arc::new(entries)));
                             }
-                        }
                     }
                 }
             }

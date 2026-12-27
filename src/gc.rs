@@ -70,14 +70,13 @@ impl GCCollector {
     fn mark_all(&mut self, txn: &mut TransactionMut) {
         for (_, client_blocks) in txn.store.blocks.iter_mut() {
             for mut block in client_blocks.iter() {
-                if let Block::Item(item) = block.as_mut() {
-                    if item.is_deleted() {
+                if let Block::Item(item) = block.as_mut()
+                    && item.is_deleted() {
                         if !item.info.is_keep() {
                             item.gc(self, false);
                         }
                         txn.merge_blocks.push(item.id);
                     }
-                }
             }
         }
     }
@@ -98,12 +97,11 @@ impl GCCollector {
                         continue;
                     };
                     let block = block_ref.as_mut();
-                    if let Block::Item(item) = block {
-                        if item.is_deleted() {
+                    if let Block::Item(item) = block
+                        && item.is_deleted() {
                             let gc = Block::GC(item.block_range());
                             *block = gc;
                         }
-                    }
                 }
             }
         }

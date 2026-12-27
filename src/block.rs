@@ -369,12 +369,11 @@ impl Block {
                 ItemPtr::from(a).try_squash(ItemPtr::from(b.as_ref()))
             }
             (Block::Skip(a), Block::Skip(b)) | (Block::GC(a), Block::GC(b)) => {
-                if a.client == b.client && a.clock.checked_add(a.len) == Some(b.clock) {
-                    if let Some(new_len) = a.len.checked_add(b.len) {
+                if a.client == b.client && a.clock.checked_add(a.len) == Some(b.clock)
+                    && let Some(new_len) = a.len.checked_add(b.len) {
                         a.len = new_len;
                         return true;
                     }
-                }
                 false
             }
             _ => false,
@@ -493,8 +492,8 @@ impl ItemPtr {
 
         let mut parent_block = item.parent.as_branch().and_then(|b| b.item);
         // make sure that parent is redone
-        if let Some(mut parent) = parent_block {
-            if parent.is_deleted() {
+        if let Some(mut parent) = parent_block
+            && parent.is_deleted() {
                 // try to undo parent if it will be undone anyway
                 if parent.redone.is_none()
                     && (!redo_items.contains(&parent)
@@ -514,7 +513,6 @@ impl ItemPtr {
                     redone = parent_block.and_then(|ptr| ptr.redone);
                 }
             }
-        }
         let parent_branch = BranchPtr::from(if let Some(item) = parent_block.as_deref() {
             if let ItemContent::Type(b) = &item.content {
                 b.as_ref()
@@ -563,22 +561,20 @@ impl ItemPtr {
                     break;
                 }
 
-                if let Some(left_item) = left.as_deref() {
-                    if left_item.right.is_some() {
+                if let Some(left_item) = left.as_deref()
+                    && left_item.right.is_some() {
                         // It is not possible to redo this item because it conflicts with a
                         // change from another client
                         return None;
                     }
-                }
             } else {
                 left = parent_branch.map.get(sub).cloned();
             }
 
-            if let Some(item) = &left {
-                if item.parent.as_branch() != Some(&parent_branch) {
+            if let Some(item) = &left
+                && item.parent.as_branch() != Some(&parent_branch) {
                     left = parent_branch.map.get(sub).cloned();
                 }
-            }
         } else {
             // Is an array item. Insert at the old position
             left = item.left;
@@ -701,11 +697,10 @@ impl ItemPtr {
             // 3-byte U+FFFD replacement chars (+2 UTF-8 bytes); keep parent.content_len exact.
             let new_utf8_len =
                 item.content_len(OffsetKind::Bytes) + new.content_len(OffsetKind::Bytes);
-            if new_utf8_len != old_utf8_len {
-                if let TypePtr::Branch(mut parent) = item.parent {
+            if new_utf8_len != old_utf8_len
+                && let TypePtr::Branch(mut parent) = item.parent {
                     parent.content_len = parent.content_len + new_utf8_len - old_utf8_len;
                 }
-            }
         }
         new.left = Some(self_ptr);
         new.right = item.right;
@@ -715,14 +710,13 @@ impl ItemPtr {
             right.left = Some(new_ptr);
         }
 
-        if let Some(parent_sub) = item.parent_sub.as_ref() {
-            if item.right.is_none() {
+        if let Some(parent_sub) = item.parent_sub.as_ref()
+            && item.right.is_none() {
                 // update parent.map
                 if let TypePtr::Branch(mut branch) = item.parent {
                     branch.map.insert(parent_sub.clone(), new_ptr);
                 }
             }
-        }
 
         item.right = Some(new_ptr);
 
@@ -910,11 +904,10 @@ impl Item {
 
     fn needs_deletion(&self, parent: BranchPtr) -> bool {
         // delete current item if its parent was deleted
-        if let Some(item) = parent.item {
-            if item.is_deleted() {
+        if let Some(item) = parent.item
+            && item.is_deleted() {
                 return true;
             }
-        }
 
         // delete current item if it's a Map entry and it's not the right most one entry
         self.parent_sub.is_some() && self.right.is_some()
@@ -1112,11 +1105,10 @@ impl<'doc> TransactionMut<'doc> {
             if item.parent_sub.is_none() || item.parent_sub == left.parent_sub {
                 item.parent_sub = left.parent_sub.clone();
             }
-        } else if let Some(right) = item.right {
-            if item.parent_sub.is_none() || item.parent_sub == right.parent_sub {
+        } else if let Some(right) = item.right
+            && (item.parent_sub.is_none() || item.parent_sub == right.parent_sub) {
                 item.parent_sub = right.parent_sub.clone();
             }
-        }
 
         let mut parent = match &item.parent {
             TypePtr::Branch(branch) => *branch,
@@ -1180,11 +1172,10 @@ impl<'doc> TransactionMut<'doc> {
             right.left = Some(item_ptr);
         } else if let Some(parent_sub) = item.parent_sub.as_ref() {
             // set as current parent value if right === null and this is parentSub
-            if let Some(prev) = parent.map.insert(parent_sub.clone(), item_ptr) {
-                if Some(prev) != item.left {
+            if let Some(prev) = parent.map.insert(parent_sub.clone(), item_ptr)
+                && Some(prev) != item.left {
                     self.delete(prev);
                 }
-            }
             if let Some(left) = item.left {
                 #[cfg(feature = "weak")]
                 if left.info.is_linked() {
@@ -1206,11 +1197,10 @@ impl<'doc> TransactionMut<'doc> {
                 parent.content_len += item.content_len(encoding);
             }
             #[cfg(feature = "weak")]
-            if let (Some(l), Some(r)) = (item.left, item.right) {
-                if l.info.is_linked() || r.info.is_linked() {
+            if let (Some(l), Some(r)) = (item.left, item.right)
+                && (l.info.is_linked() || r.info.is_linked()) {
                     crate::types::weak::join_linked_range(item_ptr, self);
                 }
-            }
         }
         self.insert_set.insert(item.id, item.len);
         self.store.blocks.push(Block::Item(item));
@@ -1220,14 +1210,13 @@ impl<'doc> TransactionMut<'doc> {
         self.add_changed_type(parent, item.parent_sub.clone());
 
         #[cfg(feature = "weak")]
-        if item.info.is_linked() {
-            if let Some(links) = self.store.linked_by.get(&ItemPtr::from(&*item)).cloned() {
+        if item.info.is_linked()
+            && let Some(links) = self.store.linked_by.get(&ItemPtr::from(&*item)).cloned() {
                 // notify links about changes
                 for link in links.iter() {
                     self.add_changed_type(*link, item.parent_sub.clone());
                 }
             }
-        }
 
         if item.needs_deletion(parent) {
             self.delete(item_ptr);

@@ -46,12 +46,11 @@ fn push_coalesced<T: Merge, A: smallvec::Array<Item = (Range<u32>, T)>>(
     if range.start >= range.end {
         return;
     }
-    if let Some(last) = vec.last_mut() {
-        if last.0.end >= range.start && last.1 == value {
+    if let Some(last) = vec.last_mut()
+        && last.0.end >= range.start && last.1 == value {
             last.0.end = last.0.end.max(range.end);
             return;
         }
-    }
     vec.push((range, value));
 }
 
@@ -135,8 +134,8 @@ impl<T: Merge> IdRanges<T> {
 
         // Tail-fast path: if the new range starts at or after the last entry,
         // no binary search needed. Common when accumulating updates in clock order.
-        if let Some(last) = self.0.last_mut() {
-            if range.start >= last.0.start {
+        if let Some(last) = self.0.last_mut()
+            && range.start >= last.0.start {
                 if range.start > last.0.end {
                     // Disjoint after last — just push
                     self.0.push((range, value));
@@ -155,7 +154,6 @@ impl<T: Merge> IdRanges<T> {
                 }
                 // Partial overlap with different value — fall through to general path
             }
-        }
 
         // Find first potentially overlapping entry
         let mut lo = self.0.partition_point(|e| e.0.start < range.start);
@@ -854,14 +852,13 @@ impl<'a, T: Merge> Iterator for BlockSliceIter<'a, T> {
 
             // Advance to the next client.
             let (client_id, ranges) = self.client_iter.next()?;
-            if let Some(blocks) = self.store.get_client(client_id) {
-                if let Some(last) = blocks.last() {
+            if let Some(blocks) = self.store.get_client(client_id)
+                && let Some(last) = blocks.last() {
                     self.client_end_clock = last.as_ref().next_clock();
                     self.blocks = Some(blocks);
                     self.range_iter = Some(ranges.iter());
                     continue;
                 }
-            }
             // No blocks for this client — try next.
         }
     }

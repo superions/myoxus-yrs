@@ -141,11 +141,10 @@ impl WireContent {
             }
             BLOCK_ITEM_TYPE_REF_NUMBER => {
                 let type_ref = TypeRef::decode(decoder)?;
-                if let TypeRef::XmlElement(name) = &type_ref {
-                    if name.len() > limits.max_string_bytes {
+                if let TypeRef::XmlElement(name) = &type_ref
+                    && name.len() > limits.max_string_bytes {
                         return Err(Error::Malformed(MalformedKind::LimitExceeded));
                     }
-                }
                 Ok(WireContent::Type(type_ref))
             }
             BLOCK_ITEM_ANY_REF_NUMBER => {
@@ -165,11 +164,10 @@ impl WireContent {
                 if options.guid.len() > limits.max_string_bytes {
                     return Err(Error::Malformed(MalformedKind::LimitExceeded));
                 }
-                if let Some(collection_id) = &options.collection_id {
-                    if collection_id.len() > limits.max_string_bytes {
+                if let Some(collection_id) = &options.collection_id
+                    && collection_id.len() > limits.max_string_bytes {
                         return Err(Error::Malformed(MalformedKind::LimitExceeded));
                     }
-                }
                 options.should_load = options.should_load || options.auto_load;
                 Ok(WireContent::Doc(options))
             }
@@ -487,12 +485,11 @@ impl WireBlock {
     pub(crate) fn try_squash(&mut self, other: &WireBlock) -> bool {
         match (self, other) {
             (WireBlock::Skip(a), WireBlock::Skip(b)) | (WireBlock::GC(a), WireBlock::GC(b)) => {
-                if a.client == b.client && a.clock.checked_add(a.len) == Some(b.clock) {
-                    if let Some(new_len) = a.len.checked_add(b.len) {
+                if a.client == b.client && a.clock.checked_add(a.len) == Some(b.clock)
+                    && let Some(new_len) = a.len.checked_add(b.len) {
                         a.len = new_len;
                         return true;
                     }
-                }
                 false
             }
             _ => false,
@@ -1054,40 +1051,34 @@ impl Update {
 
     fn missing_dependency(block: &WireBlock, store: &Store) -> Option<ClientID> {
         if let WireBlock::Item(item) = block {
-            if let Some(origin_left) = &item.origin {
-                if store.blocks.is_missing(origin_left) {
+            if let Some(origin_left) = &item.origin
+                && store.blocks.is_missing(origin_left) {
                     return Some(origin_left.client);
                 }
-            }
 
-            if let Some(origin_right) = &item.right_origin {
-                if store.blocks.is_missing(origin_right) {
+            if let Some(origin_right) = &item.right_origin
+                && store.blocks.is_missing(origin_right) {
                     return Some(origin_right.client);
                 }
-            }
 
-            if let WireParent::ID(parent_id) = &item.parent {
-                if store.blocks.is_missing(parent_id) {
+            if let WireParent::ID(parent_id) = &item.parent
+                && store.blocks.is_missing(parent_id) {
                     return Some(parent_id.client);
                 }
-            }
 
             #[cfg(feature = "weak")]
             if let WireContent::Type(crate::types::TypeRef::WeakLink(source)) = &item.content {
                 let start = source.quote_start.id();
                 let end = source.quote_end.id();
-                if let Some(start) = start {
-                    if store.blocks.is_missing(start) {
+                if let Some(start) = start
+                    && store.blocks.is_missing(start) {
                         return Some(start.client);
                     }
-                }
-                if start != end {
-                    if let Some(end) = &source.quote_end.id() {
-                        if store.blocks.is_missing(end) {
+                if start != end
+                    && let Some(end) = &source.quote_end.id()
+                        && store.blocks.is_missing(end) {
                             return Some(end.client);
                         }
-                    }
-                }
             }
         }
         None

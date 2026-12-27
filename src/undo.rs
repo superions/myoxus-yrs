@@ -283,11 +283,10 @@ where
     }
 
     fn should_skip(inner: &Inner<M>, txn: &TransactionMut) -> bool {
-        if let Some(capture_transaction) = &inner.options.capture_transaction {
-            if !capture_transaction(txn) {
+        if let Some(capture_transaction) = &inner.options.capture_transaction
+            && !capture_transaction(txn) {
                 return true;
             }
-        }
         let doc_id = txn.doc().guid();
         let in_scope = inner.scope.get(&doc_id).is_some_and(|branches| {
             txn.changed_parent_types
@@ -321,11 +320,10 @@ where
                     } else {
                         let mut deleted = stack_item.deletions.blocks();
                         while let Some(slice) = deleted.next(txn) {
-                            if let Some(item) = slice.as_item() {
-                                if is_in_scope(&doc_scope, Some(item)) {
+                            if let Some(item) = slice.as_item()
+                                && is_in_scope(&doc_scope, Some(item)) {
                                     item.keep(false);
                                 }
-                            }
                         }
                         false
                     }
@@ -373,11 +371,10 @@ where
             let ds = txn.delete_set.clone();
             let mut deleted = ds.blocks();
             while let Some(slice) = deleted.next(txn) {
-                if let Some(item) = slice.as_item() {
-                    if is_in_scope(&doc_scope, Some(item)) {
+                if let Some(item) = slice.as_item()
+                    && is_in_scope(&doc_scope, Some(item)) {
                         item.keep(true);
                     }
-                }
             }
 
             let observer = if !extend {
@@ -557,11 +554,10 @@ where
                 // Mutating `item.keep(false)` requires exclusive write access to the store.
                 let txn = doc.transact_mut();
                 while let Some(slice) = deleted.next(&txn) {
-                    if let Some(item) = slice.as_item() {
-                        if doc_scope.is_some_and(|branches| is_in_scope(branches, Some(item))) {
+                    if let Some(item) = slice.as_item()
+                        && doc_scope.is_some_and(|branches| is_in_scope(branches, Some(item))) {
                             item.keep(false);
                         }
-                    }
                 }
             }
         }

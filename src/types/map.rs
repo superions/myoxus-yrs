@@ -230,17 +230,13 @@ pub trait Map: AsRef<Branch> + Sized {
         let key = key.into();
         let value = value.into();
         let branch = self.as_ref();
-        if let Some(item) = branch.map.get(&key) {
-            if !item.is_deleted() {
-                if let ItemContent::Any(content) = &item.content {
-                    if let Some(last) = content.last() {
-                        if last == &value {
+        if let Some(item) = branch.map.get(&key)
+            && !item.is_deleted()
+                && let ItemContent::Any(content) = &item.content
+                    && let Some(last) = content.last()
+                        && last == &value {
                             return false;
                         }
-                    }
-                }
-            }
-        }
 
         self.insert(txn, key, value);
         true
@@ -256,11 +252,10 @@ pub trait Map: AsRef<Branch> + Sized {
     {
         let key = key.into();
         let branch = self.as_ref();
-        if let Some(value) = branch.get(txn, &key) {
-            if let Ok(value) = value.try_into() {
+        if let Some(value) = branch.get(txn, &key)
+            && let Ok(value) = value.try_into() {
                 return value;
             }
-        }
         let value = V::default_prelim();
         self.insert(txn, key, value)
     }
@@ -426,11 +421,10 @@ impl<'a, T: ReadTxn> Iterator for MapIntoIter<'a, T> {
 
     fn next(&mut self) -> Option<Self::Item> {
         for (key, item) in self.entries.by_ref() {
-            if !item.is_deleted() {
-                if let Some(content) = item.content.get_last() {
+            if !item.is_deleted()
+                && let Some(content) = item.content.get_last() {
                     return Some((key, content));
                 }
-            }
         }
         None
     }

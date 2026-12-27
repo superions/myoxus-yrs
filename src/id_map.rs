@@ -126,8 +126,8 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
         let block_end = range.clock + range.len;
         let mut result: Vec<AttrRange<A>> = Vec::new();
 
-        if let Some(dr) = self.inner.get(&client) {
-            if let Some(mut index) = dr.find_start(block_start) {
+        if let Some(dr) = self.inner.get(&client)
+            && let Some(mut index) = dr.find_start(block_start) {
                 let entries = dr.as_slice();
                 let mut prev_end = block_start;
                 while index < entries.len() {
@@ -155,7 +155,6 @@ impl<A: PartialEq + Eq + Hash + Clone> IdMap<A> {
                     index += 1;
                 }
             }
-        }
 
         if let Some(last) = result.last() {
             let end = last.range.end;
@@ -310,8 +309,8 @@ impl<'a, A: PartialEq + Eq + Hash + Clone> Iterator for Iter<'a, A> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(iter) = self.current_iter.as_mut() {
-                if let Some((range, attrs)) = iter.next() {
+            if let Some(iter) = self.current_iter.as_mut()
+                && let Some((range, attrs)) = iter.next() {
                     return Some((
                         self.current_client.unwrap(),
                         AttrRange {
@@ -320,7 +319,6 @@ impl<'a, A: PartialEq + Eq + Hash + Clone> Iterator for Iter<'a, A> {
                         },
                     ));
                 }
-            }
             let (client, ranges) = self.inner.next()?;
             self.current_client = Some(*client);
             self.current_iter = Some(ranges.iter());

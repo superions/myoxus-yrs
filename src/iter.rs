@@ -294,8 +294,8 @@ where
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            if let Some(slice) = &mut self.current {
-                if slice.start <= slice.end {
+            if let Some(slice) = &mut self.current
+                && slice.start <= slice.end {
                     let item = slice.ptr.deref();
                     if !item.is_deleted() {
                         let mut buf = [Out::default()];
@@ -306,7 +306,6 @@ where
                         }
                     }
                 }
-            }
             self.current = Some(self.iter.next()?);
         }
     }

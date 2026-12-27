@@ -219,14 +219,13 @@ impl<'a> Iterator for JsonPathIter<'a> {
 
             if !early_return {
                 return Some(frame.current);
-            } else if frame.is_descending {
-                if let Some(iter) = frame.current.try_iter() {
+            } else if frame.is_descending
+                && let Some(iter) = frame.current.try_iter() {
                     frame.iter = Some(Box::new(iter.map(|(_, value)| value)));
                     frame.is_descending = true;
                     frame.index = frame.index.saturating_sub(1);
                     continue 'outer;
                 }
-            }
 
             if frame.iter.is_none() && !frame.ascend() {
                 return None;

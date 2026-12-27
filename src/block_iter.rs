@@ -100,8 +100,8 @@ impl BlockIter {
         while self.can_forward(item, len) {
             if item.is_none() {
                 return false;
-            } else if let Some(i) = item.as_deref() {
-                if i.is_countable() && !i.is_deleted() && len > 0 {
+            } else if let Some(i) = item.as_deref()
+                && i.is_countable() && !i.is_deleted() && len > 0 {
                     let item_len = i.content_len(encoding);
                     if item_len > len {
                         self.rel = len;
@@ -111,7 +111,6 @@ impl BlockIter {
                         len -= item_len;
                     }
                 }
-            }
 
             if self.reached_end {
                 return false;
@@ -134,15 +133,14 @@ impl BlockIter {
         }
         self.index -= len;
         let encoding = txn.store().offset_kind;
-        if self.reached_end {
-            if let Some(next_item) = self.next_item.as_deref() {
+        if self.reached_end
+            && let Some(next_item) = self.next_item.as_deref() {
                 self.rel = if next_item.is_countable() && !next_item.is_deleted() {
                     next_item.content_len(encoding)
                 } else {
                     0
                 };
             }
-        }
         if self.rel >= len {
             self.rel -= len;
             return;
@@ -301,8 +299,8 @@ impl BlockIter {
     }
 
     fn split_rel(&mut self, txn: &mut TransactionMut) {
-        if self.rel > 0 {
-            if let Some(ptr) = self.next_item {
+        if self.rel > 0
+            && let Some(ptr) = self.next_item {
                 let mut item_id = *ptr.id();
                 item_id.clock += self.rel;
                 let store = txn.store_mut();
@@ -312,7 +310,6 @@ impl BlockIter {
                     .map(|s| store.materialize(s));
                 self.rel = 0;
             }
-        }
     }
 
     pub(crate) fn read_value<T: ReadTxn>(&mut self, txn: &T) -> Option<Out> {

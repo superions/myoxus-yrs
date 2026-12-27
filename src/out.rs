@@ -258,11 +258,10 @@ pub(crate) fn out_as_prelim<T: ReadTxn>(root: &Out, txn: &T) -> In {
                     Out::YMap(map) => {
                         let mut pending = Vec::new();
                         for (key, &ptr) in map.as_ref().map.iter() {
-                            if !ptr.is_deleted() {
-                                if let Ok(value) = Out::try_from(ptr) {
+                            if !ptr.is_deleted()
+                                && let Ok(value) = Out::try_from(ptr) {
                                     pending.push((key.clone(), value));
                                 }
-                            }
                         }
                         if pending.is_empty() {
                             completed = Some(In::Map(MapPrelim::default()));

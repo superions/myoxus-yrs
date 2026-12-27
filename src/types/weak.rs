@@ -511,29 +511,26 @@ impl LinkSource {
         let end = self.quote_end.id();
         let mut i = item.to_iter();
         while let Some(item) = Iterator::next(&mut i) {
-            if let Some(end) = end {
-                if self.quote_end.assoc == Assoc::Before && &item.id == end {
+            if let Some(end) = end
+                && self.quote_end.assoc == Assoc::Before && &item.id == end {
                     break;
                 }
-            }
             if item.info.is_linked() {
                 txn.unlink(item, branch_ptr);
             }
-            if let Some(end) = end {
-                if self.quote_end.assoc == Assoc::After && item.contains(end) {
+            if let Some(end) = end
+                && self.quote_end.assoc == Assoc::After && item.contains(end) {
                     break;
                 }
-            }
         }
     }
 
     pub(crate) fn unquote<'a, T: ReadTxn>(&self, txn: &'a T) -> Unquote<'a, T> {
         let mut current = self.quote_start.get_item(txn);
-        if let Some(ptr) = &mut current {
-            if Self::try_right_most(ptr) {
+        if let Some(ptr) = &mut current
+            && Self::try_right_most(ptr) {
                 current = Some(*ptr);
             }
-        }
         if let Some(item) = current.as_deref() {
             let parent = *item.parent.as_branch().unwrap();
             Unquote::new(
@@ -600,23 +597,20 @@ impl LinkSource {
         let mut curr = self.quote_start.get_item(txn);
         let end = self.quote_end.id();
         while let Some(item) = curr.as_deref() {
-            if let Some(end) = end {
-                if self.quote_end.assoc == Assoc::Before && &item.id == end {
+            if let Some(end) = end
+                && self.quote_end.assoc == Assoc::Before && &item.id == end {
                     // right side is open (last item excluded)
                     break;
                 }
-            }
-            if !item.is_deleted() {
-                if let ItemContent::String(s) = &item.content {
+            if !item.is_deleted()
+                && let ItemContent::String(s) = &item.content {
                     result.push_str(s.as_str());
                 }
-            }
-            if let Some(end) = end {
-                if self.quote_end.assoc == Assoc::After && &item.last_id() == end {
+            if let Some(end) = end
+                && self.quote_end.assoc == Assoc::After && &item.last_id() == end {
                     // right side is closed (last item included)
                     break;
                 }
-            }
             curr = item.right;
         }
         result
@@ -624,15 +618,14 @@ impl LinkSource {
 
     pub fn to_xml_string<T: ReadTxn>(&self, txn: &T) -> String {
         let curr = self.quote_start.get_item(txn);
-        if let Some(item) = curr.as_deref() {
-            if let Some(branch) = item.parent.as_branch() {
+        if let Some(item) = curr.as_deref()
+            && let Some(branch) = item.parent.as_branch() {
                 return XmlTextRef::get_string_fragment(
                     branch.start,
                     Some(&self.quote_start),
                     Some(&self.quote_end),
                 );
             }
-        }
         String::new()
     }
 }
@@ -826,14 +819,13 @@ pub(crate) fn join_linked_range(mut block: ItemPtr, txn: &mut TransactionMut) {
                     common.insert(*link);
                 }
                 _ => {
-                    if let TypeRef::WeakLink(source) = &link.type_ref {
-                        if source.quote_end.assoc == Assoc::Before {
+                    if let TypeRef::WeakLink(source) = &link.type_ref
+                        && source.quote_end.assoc == Assoc::Before {
                             // We're at the right edge of quoted range - right neighbor is not included
                             // but the left one is. Since quotation is open on the right side, we need to
                             // include current item.
                             common.insert(*link);
                         }
-                    }
                 }
             }
         }
@@ -845,8 +837,8 @@ pub(crate) fn join_linked_range(mut block: ItemPtr, txn: &mut TransactionMut) {
                     /* already visited by previous if-loop */
                 }
                 _ => {
-                    if let TypeRef::WeakLink(source) = &link.type_ref {
-                        if source.quote_start.assoc == Assoc::After {
+                    if let TypeRef::WeakLink(source) = &link.type_ref
+                        && source.quote_start.assoc == Assoc::After {
                             let start_id = source.quote_start.id().cloned();
                             let prev_id = item.left.map(|i| i.last_id());
                             if start_id == prev_id {
@@ -855,7 +847,6 @@ pub(crate) fn join_linked_range(mut block: ItemPtr, txn: &mut TransactionMut) {
                                 common.insert(*link);
                             }
                         }
-                    }
                 }
             }
         }

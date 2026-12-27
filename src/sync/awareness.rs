@@ -110,11 +110,10 @@ impl Awareness {
         }
         let mut notified_removed = Vec::new();
         for &client_id in &stale_ids {
-            if let Some((_, state)) = self.states.remove(&client_id) {
-                if state.data.is_some() {
+            if let Some((_, state)) = self.states.remove(&client_id)
+                && state.data.is_some() {
                     notified_removed.push(client_id);
                 }
-            }
         }
         if !notified_removed.is_empty()
             && (self.on_update.has_subscribers() || self.on_change.has_subscribers())
@@ -217,14 +216,13 @@ impl Awareness {
 
     /// Clears out a state of a given client, effectively marking it as disconnected.
     pub fn remove_state(&mut self, client_id: ClientID) {
-        if let Some(limit) = self.max_clients {
-            if client_id != self.doc.client_id()
+        if let Some(limit) = self.max_clients
+            && client_id != self.doc.client_id()
                 && !self.states.contains_key(&client_id)
                 && self.states.len() >= limit
             {
                 return;
             }
-        }
         let is_removed = match self.states.entry(client_id) {
             Entry::Occupied(mut e) => {
                 let state = e.get_mut();
@@ -431,14 +429,13 @@ impl Awareness {
         let mut removed = Vec::new();
 
         for (client_id, entry) in update.clients {
-            if let Some(limit) = self.max_clients {
-                if client_id != self.doc.client_id()
+            if let Some(limit) = self.max_clients
+                && client_id != self.doc.client_id()
                     && !self.states.contains_key(&client_id)
                     && self.states.len() >= limit
                 {
                     continue;
                 }
-            }
             let mut clock = entry.clock;
             let new: Option<_> = if entry.json.as_ref() == NULL_STR {
                 None

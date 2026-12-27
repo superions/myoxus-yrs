@@ -1,0 +1,63 @@
+[package]
+name = "myoxus-yrs-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+libfuzzer-sys = "0.4"
+yrs = { package = "myoxus-yrs", path = "..", features = ["sync", "weak"] }
+
+[[bin]]
+name = "update_v1"
+path = "fuzz_targets/update_v1.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update_v2"
+path = "fuzz_targets/update_v2.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "merge_diff"
+path = "fuzz_targets/merge_diff.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "any"
+path = "fuzz_targets/any.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "id_map"
+path = "fuzz_targets/id_map.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "awareness"
+path = "fuzz_targets/awareness.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json_path"
+path = "fuzz_targets/json_path.rs"
+test = false
+doc = false
+bench = false

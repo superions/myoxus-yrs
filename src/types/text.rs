@@ -123,11 +123,10 @@ impl GetString for TextRef {
         let mut start = self.0.start;
         let mut s = String::new();
         while let Some(item) = start.as_deref() {
-            if !item.is_deleted() {
-                if let ItemContent::String(item_string) = &item.content {
+            if !item.is_deleted()
+                && let ItemContent::String(item_string) = &item.content {
                     s.push_str(item_string);
                 }
-            }
             start = item.right;
         }
         s
@@ -594,8 +593,8 @@ where
 
         let mut start_offset: i32 = if start.is_none() { 0 } else { -1 };
         'LOOP: while let Some(item) = n.as_deref() {
-            if let Some(start) = start {
-                if start_offset < 0 && item.contains(start) {
+            if let Some(start) = start
+                && start_offset < 0 && item.contains(start) {
                     if start_assoc == Assoc::After {
                         if start.clock == item.id.clock + item.len() - 1 {
                             start_offset = 0;
@@ -608,12 +607,10 @@ where
                         start_offset = start.clock as i32 - item.id.clock as i32;
                     }
                 }
-            }
-            if let Some(end) = end {
-                if end_assoc == Assoc::Before && &item.id == end {
+            if let Some(end) = end
+                && end_assoc == Assoc::Before && &item.id == end {
                     break;
                 }
-            }
             if seen(hi, item) || (lo.is_some() && seen(lo, item)) {
                 match &item.content {
                     ItemContent::String(s) => {
@@ -639,8 +636,8 @@ where
                                 start_utf16,
                                 crate::doc::OffsetKind::Bytes,
                             ) as usize;
-                            if let Some(end) = end {
-                                if item.contains(end) {
+                            if let Some(end) = end
+                                && item.contains(end) {
                                     let mut end_utf16 = end.clock - item.id.clock;
                                     if end_assoc == Assoc::After {
                                         end_utf16 += 1;
@@ -655,7 +652,6 @@ where
                                     self.pack_str();
                                     break 'LOOP;
                                 }
-                            }
                             self.buf.push_str(&s.as_str()[start_byte..]);
                         }
                     }
@@ -673,11 +669,10 @@ where
                         }
                     _ => {}
                 }
-            } else if let Some(end) = end {
-                if item.contains(end) {
+            } else if let Some(end) = end
+                && item.contains(end) {
                     break;
                 }
-            }
             n = item.right;
         }
 
@@ -791,12 +786,11 @@ fn find_position(this: BranchPtr, txn: &mut TransactionMut, index: u32) -> Optio
     }
 
     for (_, block_ptr) in format_ptrs {
-        if let Some(item) = block_ptr {
-            if let ItemContent::Format(key, value) = &item.content {
+        if let Some(item) = block_ptr
+            && let ItemContent::Format(key, value) = &item.content {
                 let attrs = pos.current_attrs.get_or_init();
                 update_current_attributes(attrs, key, value.as_ref());
             }
-        }
     }
 
     Some(pos)
@@ -939,14 +933,12 @@ fn minimize_attr_changes(pos: &mut ItemPosition, attrs: &Attrs) {
     // go right while attrs[right.key] === right.value (or right is deleted)
     while let Some(i) = pos.right.as_deref() {
         if !i.is_deleted() {
-            if let ItemContent::Format(k, v) = &i.content {
-                if let Some(v2) = attrs.get(k) {
-                    if (v.as_ref()).eq(v2) {
+            if let ItemContent::Format(k, v) = &i.content
+                && let Some(v2) = attrs.get(k)
+                    && (v.as_ref()).eq(v2) {
                         pos.forward();
                         continue;
                     }
-                }
-            }
 
             break;
         } else {
@@ -1003,15 +995,13 @@ fn insert_negated_attributes(
 ) {
     while let Some(item) = pos.right.as_deref() {
         if !item.is_deleted() {
-            if let ItemContent::Format(key, value) = &item.content {
-                if let Some(curr_val) = attrs.get(key) {
-                    if curr_val == value.as_ref() {
+            if let ItemContent::Format(key, value) = &item.content
+                && let Some(curr_val) = attrs.get(key)
+                    && curr_val == value.as_ref() {
                         attrs.remove(key);
                         pos.forward();
                         continue;
                     }
-                }
-            }
 
             break;
         } else {
@@ -1063,8 +1053,8 @@ fn clean_format_gap(
     while start != end {
         if let Some(item) = start.as_deref() {
             let right = item.right;
-            if !item.is_deleted() {
-                if let ItemContent::Format(key, value) = &item.content {
+            if !item.is_deleted()
+                && let ItemContent::Format(key, value) = &item.content {
                     let e = end_attrs.get(key).unwrap_or(&Any::Null);
                     let s = start_attrs.get(key).unwrap_or(&Any::Null);
                     if e != value.as_ref() || s == value.as_ref() {
@@ -1072,7 +1062,6 @@ fn clean_format_gap(
                         cleanups += 1;
                     }
                 }
-            }
             start = right;
         } else {
             break;
